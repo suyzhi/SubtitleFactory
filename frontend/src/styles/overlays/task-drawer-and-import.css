@@ -55,9 +55,9 @@
   overflow: hidden;
   padding: 5px;
   border: 1px solid var(--border);
-  background: var(--elevated, #38322a);
-  color: var(--text, rgba(255,255,255,.94));
-  border-color: var(--border, rgba(255,255,255,.12));
+  background: var(--elevated, #252f1c);
+  color: var(--text, #f3efd2);
+  border-color: var(--border, rgba(207, 199, 112, .20));
   box-shadow: var(--shadow-menu);
   isolation: isolate;
   border-radius: 0 0 10px 10px;
@@ -203,10 +203,10 @@
   place-items: center;
   border-radius: 50%;
   background: var(--green);
-  color: white;
+  color: var(--green-fg);
   font-size: 12px;
 }
-.pro-app .drop-overlay { background: color-mix(in srgb, var(--accent) 8%, rgba(20,14,8,.42)); }
+.pro-app .drop-overlay { background: color-mix(in srgb, var(--accent) 8%, rgba(16, 21, 12, .42)); }
 
 .pro-app .drop-overlay > div {
   border: 0;

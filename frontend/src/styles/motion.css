@@ -116,10 +116,9 @@
 .icon-action,
 .topbar-back,
 .workspace-tools-button):not(:disabled):active {
-  transform: scale(.955);
-  transition-duration: 90ms;
+  transform: scale(.95);
+  transition-duration: 100ms;
 }
-:is(.pro-app, .settings-backdrop) .button.primary:not(:disabled):hover::after { animation: sf-shine 900ms var(--ease-out); }
 .topbar-back:hover span { transform: translateX(-3px); }
 .topbar-back span { display: inline-block; transition: transform var(--dur-slow) var(--ease-spring); }
 .icon-action[aria-label*="模式"]:hover { transform: rotate(-18deg) scale(1.06); }

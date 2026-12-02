@@ -93,6 +93,8 @@ function App() {
   const {
     theme,
     changeTheme,
+    skin,
+    changeSkin,
     motionEnabled,
     setMotionEnabled,
     presentationMode,
@@ -383,7 +385,7 @@ function App() {
       <div
         data-ui-build={PROFESSIONAL_UI_MARKER}
         data-ui-layout={LIBRARY_WORKSPACE_UI_MARKER}
-        className={`app pro-app theme-${theme} ${motionEnabled ? '' : 'motion-off'} presentation-${presentationMode} ${showProjectWorkspace && activeProject ? 'workspace-active' : 'library-home'}`}
+        className={`app pro-app theme-${theme} skin-${skin} ${motionEnabled ? '' : 'motion-off'} presentation-${presentationMode} ${showProjectWorkspace && activeProject ? 'workspace-active' : 'library-home'}`}
         onDragEnter={event => {
           event.preventDefault();
           setDragActive(true);
@@ -415,6 +417,7 @@ function App() {
           showLinkPopover={showLinkPopover}
           youtubeUrl={youtubeUrl}
           theme={theme}
+          skin={skin}
           settingsButtonRef={settingsButtonRef}
           onBackToLibrary={() => setShowProjectWorkspace(false)}
           onImportLocal={handleImportLocal}
@@ -428,6 +431,11 @@ function App() {
           }}
           onToggleTaskDrawer={() => setShowTaskDrawer(value => !value)}
           onToggleTheme={origin => changeTheme(theme === 'dark' ? 'light' : 'dark', origin)}
+          onToggleSkin={origin => {
+            const next = skin === 'yuzu' ? 'classic' : 'yuzu';
+            changeSkin(next, origin);
+            showToast(next === 'yuzu' ? '已切换至「柚林晨露」主题' : '已切换至「经典暖陶」主题');
+          }}
           onOpenSettings={() => setShowSettingsCenter(true)}
         />
 
@@ -819,6 +827,13 @@ function App() {
               onAIProvidersChange={setAIProviderState}
               theme={theme}
               onThemeChange={changeTheme}
+              skin={skin}
+              onSkinChange={(next, origin) => {
+                changeSkin(next, origin);
+                showToast(
+                  next === 'yuzu' ? '已切换至「柚林晨露」主题' : '已切换至「经典暖陶」主题',
+                );
+              }}
               motionEnabled={motionEnabled}
               onMotionEnabledChange={setMotionEnabled}
               health={health}

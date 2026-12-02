@@ -32,7 +32,7 @@
   position: relative;
   aspect-ratio: 16/9;
   border-radius: 12px;
-  background: linear-gradient(135deg,#20283b,#0e1119);
+  background: linear-gradient(135deg, #1c2414, #0f140b);
   overflow: hidden;
 }
 

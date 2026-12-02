@@ -61,7 +61,12 @@ export default function EditorWorkbench({ player, editor, timeline, toolbar, ins
           const bounds = event.currentTarget.parentElement!.getBoundingClientRect();
           changeRatio(wide ? (event.clientX - bounds.left) / bounds.width * 100 : (event.clientY - bounds.top) / bounds.height * 100);
         }} onPointerUp={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); }}
-        onKeyDown={event => { if (['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'].includes(event.key)) { event.preventDefault(); changeRatio(ratio + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -2 : 2)); } }} />
+        onKeyDown={event => { if (['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'].includes(event.key)) { event.preventDefault(); changeRatio(ratio + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -2 : 2)); } }}
+      >
+        <span className="editor-divider-ruler" aria-hidden="true">
+          {Math.round(ratio)}% ◀▶ {100 - Math.round(ratio)}%
+        </span>
+      </div>
       <div className="editor-transcript">{editor}</div>
       {inspector && <aside className="editor-inspector">{inspector}</aside>}
     </div>

@@ -1,6 +1,7 @@
 import type { RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import * as api from '../api/backend';
+import type { AppSkin } from '../hooks/useAppTheme';
 import type { AppSettings, HealthStatus, ProcessingConfig } from '../types';
 import { useSlidingIndicator } from '../utils/motion';
 import { AboutSettingsTab } from './settings/AboutSettingsTab';
@@ -26,6 +27,8 @@ interface Props {
   onAIProvidersChange: (state: api.AIProvidersResponse) => void;
   theme: 'light' | 'dark';
   onThemeChange: (theme: 'light' | 'dark', origin?: HTMLElement) => void;
+  skin?: AppSkin;
+  onSkinChange?: (skin: AppSkin, origin?: HTMLElement) => void;
   motionEnabled: boolean;
   onMotionEnabledChange: (enabled: boolean) => void;
   health: HealthStatus | null;
@@ -41,6 +44,8 @@ export default function SettingsCenter(props: Props) {
     onClose,
     theme,
     onThemeChange,
+    skin = 'yuzu',
+    onSkinChange,
     motionEnabled,
     onMotionEnabledChange,
     health,
@@ -62,7 +67,7 @@ export default function SettingsCenter(props: Props) {
 
   return createPortal(
     <div
-      className={`modal-backdrop settings-backdrop theme-${theme} ${motionEnabled ? '' : 'motion-off'}`}
+      className={`modal-backdrop settings-backdrop theme-${theme} skin-${skin} ${motionEnabled ? '' : 'motion-off'}`}
       role="presentation"
       onMouseDown={onClose}
     >
@@ -206,6 +211,8 @@ export default function SettingsCenter(props: Props) {
               <AppearanceSettingsTab
                 theme={theme}
                 onThemeChange={onThemeChange}
+                skin={skin}
+                onSkinChange={onSkinChange}
                 motionEnabled={motionEnabled}
                 onMotionEnabledChange={onMotionEnabledChange}
               />

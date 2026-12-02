@@ -207,12 +207,12 @@
 .quality-fix-preview > div { display: grid; gap: 3px; }
 .quality-fix-preview del { color: var(--red); }
 .quality-fix-preview ins { color: var(--green); text-decoration: none; }
-.quality-fix-preview button.primary { background: var(--accent); color: white; }
+.quality-fix-preview button.primary { background: var(--accent); color: var(--accent-fg); }
 
 /* 属于「editor」，为保持层叠顺序放在这里 */
 .subtitle-draft-bar button.primary, .replace-preview button.primary {
   background: var(--accent);
-  color: white;
+  color: var(--accent-fg);
   border-color: transparent;
 }
 

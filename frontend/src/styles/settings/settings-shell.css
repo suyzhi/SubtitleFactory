@@ -32,8 +32,8 @@
 
 .settings-navigation nav button.active {
   background: var(--accent);
-  color: white;
-  box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--accent-fg);
+  box-shadow: var(--shadow-xs);
 }
 
 .settings-navigation nav i {

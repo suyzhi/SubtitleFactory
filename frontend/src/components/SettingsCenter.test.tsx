@@ -467,4 +467,20 @@ describe('SettingsCenter model catalog', () => {
     expect(firstClose).not.toHaveBeenCalled();
     expect(secondClose).toHaveBeenCalledOnce();
   });
+
+  it('switches between Yuzu Grove and Classic Terracotta skins from Appearance settings', () => {
+    const onSkinChange = vi.fn();
+    render(<SettingsCenter {...settingsProps({ skin: 'classic', onSkinChange })} />);
+    const backdrop = screen.getByRole('dialog', { name: '设置中心' }).closest('.settings-backdrop');
+    expect(backdrop).toHaveClass('skin-classic');
+
+    fireEvent.click(screen.getByRole('button', { name: /外观/ }));
+    expect(screen.getByText('主题风格')).toBeInTheDocument();
+    const yuzuBtn = screen.getByRole('button', { name: '柚林晨露' });
+    const classicBtn = screen.getByRole('button', { name: '经典暖陶' });
+    expect(classicBtn).toHaveClass('active');
+
+    fireEvent.click(yuzuBtn);
+    expect(onSkinChange).toHaveBeenCalledWith('yuzu', yuzuBtn);
+  });
 });
