@@ -161,7 +161,7 @@
   text-align: left;
   cursor: pointer;
 }
-.playlist-batch-more button:hover { background: var(--accent); color: var(--accent-fg); }
+.playlist-batch-more button:hover { background: var(--accent); color: white; }
 .playlist-batch-more hr { height: 1px; margin: 5px 7px; border: 0; background: var(--border); }
 .playlist-batch-more button.danger { color: var(--red); }
 .playlist-batch-more button.danger:hover { background: var(--red); color: white; }
@@ -347,7 +347,7 @@
 .playlist-action-dialog>footer button.primary {
   border-color: var(--accent);
   background: var(--accent);
-  color: var(--accent-fg);
+  color: white;
   font-weight: 700;
 }
 .playlist-action-dialog>footer button.danger { border-color: var(--red); background: var(--red); color: white; font-weight: 700; }

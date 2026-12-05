@@ -4,17 +4,12 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { revealTheme } from '../themeTransition';
 import type { PlayerPresentationMode } from '../components/SubtitlePlayer';
 
-export type AppSkin = 'yuzu' | 'classic';
-
 export function useAppTheme() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const stored = localStorage.getItem('subtitle_factory_theme');
     if (stored === 'light' || stored === 'dark') return stored;
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
-  const [skin, setSkin] = useState<AppSkin>(() =>
-    localStorage.getItem('subtitle_factory_skin') === 'classic' ? 'classic' : 'yuzu',
-  );
   const [motionEnabled, setMotionEnabled] = useState(
     () => localStorage.getItem('subtitle_factory_motion') !== 'off',
   );
@@ -49,28 +44,6 @@ export function useAppTheme() {
     });
   }, [motionEnabled, theme]);
 
-  const changeSkin = useCallback((next: AppSkin, origin?: HTMLElement) => {
-    if (themeTransitionBusy.current || next === skin) return;
-    const apply = () => flushSync(() => setSkin(next));
-    if (
-      !motionEnabled ||
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
-      !document.startViewTransition
-    ) {
-      apply();
-      return;
-    }
-    const trigger = origin || document.querySelector<HTMLElement>('.skin-switch-button');
-    if (!trigger) {
-      apply();
-      return;
-    }
-    themeTransitionBusy.current = true;
-    void revealTheme(apply, trigger).finally(() => {
-      themeTransitionBusy.current = false;
-    });
-  }, [motionEnabled, skin]);
-
   useEffect(() => {
     localStorage.setItem('subtitle_factory_theme', theme);
     document.documentElement.style.colorScheme = theme;
@@ -79,11 +52,6 @@ export function useAppTheme() {
       void getCurrentWindow().setTheme(theme).catch(() => undefined);
     }
   }, [theme]);
-
-  useEffect(() => {
-    localStorage.setItem('subtitle_factory_skin', skin);
-    document.documentElement.dataset.skin = skin;
-  }, [skin]);
 
   useEffect(() => {
     localStorage.setItem('subtitle_factory_motion', motionEnabled ? 'on' : 'off');
@@ -142,8 +110,6 @@ export function useAppTheme() {
   return {
     theme,
     changeTheme,
-    skin,
-    changeSkin,
     motionEnabled,
     setMotionEnabled,
     presentationMode,

@@ -143,7 +143,7 @@
   min-height: 135px;
   border: 0;
   border-radius: 0;
-  background: linear-gradient(145deg, #2d381e, #161c10);
+  background: linear-gradient(145deg, #4a4238, #2a2620);
 }
 .app-library .project-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .app-library .project-thumb-fallback { font-size: 30px; color: rgba(255,255,255,.72); }
@@ -200,7 +200,7 @@
 }
 .app-library .project-more:hover { background: rgba(0, 0, 0, .64); }
 .app-library .trash-card .project-more { opacity: 1; }
-.pro-app.theme-dark .app-library .project-card, .pro-app.theme-dark .app-library .project-card-copy { background: var(--surface); }
+.pro-app.theme-dark .app-library .project-card, .pro-app.theme-dark .app-library .project-card-copy { background: #2a2620; }
 .pro-app.theme-dark .app-library .project-more { opacity: 1; }
 
 .app-library .project-empty {

@@ -86,7 +86,7 @@
   color: var(--accent);
 }
 .pro-app .task-stepper button[aria-pressed="true"] strong { color: var(--accent); }
-.pro-app .task-stepper .step-success i { border-color: transparent; background: var(--green); color: var(--green-fg); }
+.pro-app .task-stepper .step-success i { border-color: transparent; background: var(--green); color: #fff; }
 .pro-app .task-stepper .step-success small { color: var(--green); }
 .pro-app .task-stepper .step-failed i { border-color: transparent; background: var(--red); color: #fff; }
 .pro-app .task-stepper .step-failed small { color: var(--red); }
@@ -130,7 +130,7 @@
 
 .pro-app .task-live progress::-webkit-progress-value {
   border-radius: 6px;
-  background: repeating-linear-gradient(-45deg, var(--accent) 0 8px, color-mix(in srgb, var(--accent) 76%, var(--surface)) 8px 16px);
+  background: repeating-linear-gradient(-45deg, var(--accent) 0 8px, color-mix(in srgb, var(--accent) 80%, white) 8px 16px);
   background-size: 32px 100%;
   animation: sf-stripes 1s linear infinite;
 }
@@ -274,10 +274,7 @@
 }
 .pro-app .workspace-tool-panel .recovery-card { margin: 0; border-radius: 12px; }
 
-.pro-app .task-stepper .step-success button[aria-pressed="true"] i {
-  color: var(--green-fg);
-  border-color: transparent;
-}
+.pro-app .task-stepper .step-success button[aria-pressed="true"] i,
 .pro-app .task-stepper .step-failed button[aria-pressed="true"] i {
   color: #fff;
   border-color: transparent;

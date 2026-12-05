@@ -5,7 +5,7 @@
   display: flex;
   flex-direction: column;
   color: var(--text);
-  background: radial-gradient(circle at 55% -30%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 42%), var(--bg);
+  background: radial-gradient(circle at 55% -30%, rgba(201, 100, 66, .06), transparent 42%), var(--bg);
   transition: background-color .28s ease, color .28s ease;
 }
 
@@ -342,7 +342,7 @@
   cursor: pointer;
 }
 .ai-settings-form input:focus, .ai-settings-form select:focus { border-color: var(--accent); }
-.theme-light .ai-settings-form input, .theme-light .ai-settings-form select { background: var(--elevated); color: var(--text); }
+.theme-light .ai-settings-form input, .theme-light .ai-settings-form select { background: #fffefb; color: var(--text); }
 
 .settings-backdrop {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;

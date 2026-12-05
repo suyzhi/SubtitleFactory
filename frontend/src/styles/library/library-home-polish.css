@@ -15,36 +15,16 @@
 
 .pro-app .v05-shell.app-library {
   padding: 40px clamp(28px, 5.5vw, 88px) 72px;
-  background: radial-gradient(880px 380px at 8% 0%, color-mix(in srgb, var(--yuzu-25) 55%, transparent), transparent 64%),
-    radial-gradient(720px 420px at 92% 12%, color-mix(in srgb, var(--yuzu-75) 20%, transparent), transparent 66%),
-    var(--window-bg);
-  background-attachment: local;
-}
-
-.pro-app.theme-dark .v05-shell.app-library {
-  background: radial-gradient(860px 380px at 10% 0%, color-mix(in srgb, var(--yuzu-100) 26%, transparent), transparent 64%),
-    radial-gradient(700px 420px at 90% 15%, color-mix(in srgb, var(--yuzu-50) 11%, transparent), transparent 65%),
-    var(--window-bg);
-  background-attachment: local;
-}
-
-.pro-app.skin-classic .v05-shell.app-library {
   background: radial-gradient(560px 300px at calc(clamp(28px, 5.5vw, 88px) + 120px) 60px, color-mix(in srgb, var(--accent) 13%, transparent), transparent 70%),
     radial-gradient(460px 260px at calc(clamp(28px, 5.5vw, 88px) + 380px) 20px, color-mix(in srgb, var(--yellow) 9%, transparent), transparent 70%),
     var(--window-bg);
   background-attachment: local;
 }
-.pro-app.skin-classic.theme-dark .v05-shell.app-library {
+
+.pro-app.theme-dark .v05-shell.app-library {
   background: radial-gradient(560px 300px at calc(clamp(28px, 5.5vw, 88px) + 120px) 60px, color-mix(in srgb, var(--accent) 9%, transparent), transparent 70%),
     var(--window-bg);
   background-attachment: local;
-}
-.pro-app.skin-classic .library-overview > div::before,
-.pro-app.skin-classic .app-library .project-card::before {
-  display: none;
-}
-.pro-app.skin-classic .app-library .project-thumb {
-  background: linear-gradient(145deg, #4a4238, #2a2620);
 }
 .pro-app .library-page-header { margin-bottom: 30px; padding-top: 8px; }
 
@@ -84,28 +64,10 @@
   position: relative;
   overflow: hidden;
   padding: 18px 20px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-soft);
   border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--surface) 84%, transparent);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: linear-gradient(180deg, var(--surface), color-mix(in srgb, var(--surface) 55%, var(--surface-2)));
   box-shadow: var(--shadow-card);
-}
-
-.pro-app .library-overview > div::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  pointer-events: none;
-  opacity: .55;
-  background-image:
-    radial-gradient(150px circle at var(--rx, -999px) var(--ry, -999px), var(--spotlight-glow), transparent 72%),
-    var(--halftone-pattern);
-  background-repeat: no-repeat, repeat;
-  background-size: auto, 18px 16px;
-  -webkit-mask-image: radial-gradient(150px circle at var(--rx, -999px) var(--ry, -999px), #000 0%, transparent 72%);
-  mask-image: radial-gradient(150px circle at var(--rx, -999px) var(--ry, -999px), #000 0%, transparent 72%);
 }
 
 .pro-app .library-overview > div::after {
@@ -116,7 +78,7 @@
   right: 18px;
   height: 2px;
   border-radius: 0 0 2px 2px;
-  background: var(--accent);
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
   opacity: 0;
   transition: opacity var(--dur-base, .2s) ease;
 }
@@ -124,7 +86,7 @@
 .pro-app .library-overview > div:hover {
   transform: translateY(-2px);
   box-shadow: var(--shadow-raised);
-  border-color: var(--spotlight-border);
+  border-color: var(--border);
 }
 .pro-app .library-overview > div:hover::after { opacity: .9; }
 .pro-app .library-overview span { color: var(--text-2); font-size: 12px; font-weight: 600; }
@@ -195,7 +157,7 @@
   padding: 0 16px 0 42px;
   border: 1px solid var(--border-soft);
   border-radius: 14px;
-  background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='7' cy='7' r='5.25' fill='none' stroke='%236c7a56' stroke-width='1.6'/%3E%3Cpath d='M11 11l3.5 3.5' stroke='%236c7a56' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat 16px center;
+  background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='7' cy='7' r='5.25' fill='none' stroke='%238a7e70' stroke-width='1.6'/%3E%3Cpath d='M11 11l3.5 3.5' stroke='%238a7e70' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat 16px center;
   box-shadow: var(--shadow-card);
   font-size: 14px;
   transition: border-color var(--dur-base, .2s) ease, box-shadow var(--dur-base, .2s) ease;
@@ -222,34 +184,15 @@
 .pro-app .app-library .project-group-items { grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 20px; }
 
 .pro-app .app-library .project-card {
-  position: relative;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border-soft);
+  border-radius: 18px;
+  background: var(--surface);
   box-shadow: var(--shadow-card);
 }
 
-.pro-app .app-library .project-card::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  pointer-events: none;
-  opacity: .52;
-  background-image:
-    radial-gradient(160px circle at var(--rx, -999px) var(--ry, -999px), var(--spotlight-glow), transparent 72%),
-    var(--halftone-pattern);
-  background-repeat: no-repeat, repeat;
-  background-size: auto, 18px 16px;
-  -webkit-mask-image: radial-gradient(155px circle at var(--rx, -999px) var(--ry, -999px), #000 0%, transparent 72%);
-  mask-image: radial-gradient(155px circle at var(--rx, -999px) var(--ry, -999px), #000 0%, transparent 72%);
-}
-
 .pro-app .app-library .project-card:hover {
-  transform: translateY(-4px);
-  border-color: var(--spotlight-border);
+  transform: translateY(-5px);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
   box-shadow: var(--shadow-raised);
 }
 

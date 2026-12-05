@@ -179,11 +179,13 @@ html.layout-morphing .app-library .project-card-shell[data-morph] .project-thumb
 }
 
 .pro-app .library-overview.library-stats {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 14px;
-  width: 100%;
-  margin: -6px 0 28px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0;
+  width: max-content;
+  max-width: 100%;
+  margin: -12px 0 28px;
   padding: 0;
   border: 0;
   background: none;
@@ -191,39 +193,33 @@ html.layout-morphing .app-library .project-card-shell[data-morph] .project-thumb
 }
 
 .pro-app .library-stats > div {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 4px 12px;
-  padding: 17px 19px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--surface) 86%, transparent);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  overflow: visible;
 }
-.pro-app .library-stats > div::after { display: block; }
-.pro-app .library-stats > div:hover {
-  transform: translateY(-2px);
-  border-color: var(--spotlight-border);
-  box-shadow: var(--shadow-raised);
-}
+.pro-app .library-stats > div:first-child { padding-left: 0; }
+.pro-app .library-stats > div + div { border-left: 1px solid var(--border); }
+.pro-app .library-stats > div::after { display: none; }
+.pro-app .library-stats > div:hover { transform: none; box-shadow: none; }
 
 .pro-app .library-stats strong {
-  grid-column: 2;
-  grid-row: 1 / span 2;
-  align-self: center;
-  font-size: 26px;
+  grid-column: auto;
+  grid-row: auto;
+  font-size: 22px;
   font-weight: 700;
-  letter-spacing: -.03em;
+  letter-spacing: -.02em;
   color: var(--text);
 }
-.pro-app .library-stats span { color: var(--text-2); font-size: 12.5px; font-weight: 600; }
-.pro-app .library-stats .library-runtime-card strong { font-size: 15px; }
+.pro-app .library-stats span { color: var(--text-2); font-size: 13px; font-weight: 500; }
+.pro-app .library-stats .library-runtime-card strong { font-size: 14px; }
 .pro-app .library-stats .library-runtime-card strong::before { align-self: center; }
-.pro-app .app-library .project-thumb { min-height: 142px; border-radius: 15px 15px 0 0; }
+.pro-app .app-library .project-thumb { min-height: 142px; border-radius: 17px 17px 0 0; }
 
 .pro-app .app-library .library-list-view .project-thumb {
   width: 96px;

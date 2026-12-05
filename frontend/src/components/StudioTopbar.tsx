@@ -1,6 +1,5 @@
 import type { RefObject } from 'react';
 import appIcon from '../assets/branding/app-icon-ui.png';
-import type { AppSkin } from '../hooks/useAppTheme';
 import { languageLabel } from '../languages';
 import { projectReadiness, taskProgressLabel } from '../projectState';
 import type { Project, SubtitleSegment, TaskStatus } from '../types';
@@ -22,7 +21,6 @@ interface Props {
   showLinkPopover: boolean;
   youtubeUrl: string;
   theme: 'dark' | 'light';
-  skin?: AppSkin;
   settingsButtonRef: RefObject<HTMLButtonElement | null>;
   onBackToLibrary: () => void;
   onImportLocal: () => void;
@@ -32,7 +30,6 @@ interface Props {
   onSubmitLink: (url: string) => void;
   onToggleTaskDrawer: () => void;
   onToggleTheme: (origin: HTMLElement) => void;
-  onToggleSkin?: (origin: HTMLElement) => void;
   onOpenSettings: () => void;
 }
 
@@ -50,7 +47,6 @@ export default function StudioTopbar({
   showLinkPopover,
   youtubeUrl,
   theme,
-  skin = 'yuzu',
   settingsButtonRef,
   onBackToLibrary,
   onImportLocal,
@@ -60,7 +56,6 @@ export default function StudioTopbar({
   onSubmitLink,
   onToggleTaskDrawer,
   onToggleTheme,
-  onToggleSkin,
   onOpenSettings,
 }: Props) {
   return (
@@ -123,7 +118,6 @@ export default function StudioTopbar({
           aria-expanded={showTaskDrawer}
         >
           <i className={`backend-dot ${backendStatus}`} />
-          <span className="task-telemetry-tris" aria-hidden="true">▲▲▲</span>
           <span>
             {isProcessing
               ? currentTask
@@ -137,17 +131,6 @@ export default function StudioTopbar({
                   ? '正在启动'
                   : '引擎异常'}
           </span>
-        </button>
-        <button
-          type="button"
-          className="topbar-button skin-switch-button"
-          aria-label={skin === 'yuzu' ? '切换为经典暖陶主题' : '切换为柚林晨露主题'}
-          title={skin === 'yuzu' ? '当前：柚林晨露 · 点击切换经典暖陶' : '当前：经典暖陶 · 点击切换柚林晨露'}
-          onClick={event => onToggleSkin?.(event.currentTarget)}
-        >
-          <PlayerIcon name="palette" />
-          <i className="skin-swatch-dot" aria-hidden="true" />
-          <span className="skin-switch-label">{skin === 'yuzu' ? '柚林' : '暖陶'}</span>
         </button>
         <button
           className="icon-action"

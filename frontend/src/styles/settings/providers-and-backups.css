@@ -179,20 +179,17 @@
 .settings-backdrop .toggle-row > input[type="checkbox"]:active::after { width: 24px; }
 
 .settings-backdrop .toggle-row > input[type="checkbox"]:checked {
-  background: var(--accent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent);
+  background: var(--accent-grad);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, black 10%);
 }
-.settings-backdrop .toggle-row > input[type="checkbox"]:checked::after {
-  transform: translateX(16px);
-  background: var(--accent-fg);
-}
+.settings-backdrop .toggle-row > input[type="checkbox"]:checked::after { transform: translateX(16px); }
 .settings-backdrop .toggle-row > input[type="checkbox"]:checked:active::after { transform: translateX(12px); }
 
 .pro-app .modal-backdrop,
 .modal-backdrop.settings-backdrop,
 .pro-app .utility-dialog-backdrop,
 .pro-app .preflight-overlay {
-  background: rgba(20, 25, 16, .34);
+  background: rgba(24, 18, 12, .34);
   backdrop-filter: blur(12px) saturate(1.2);
   -webkit-backdrop-filter: blur(12px) saturate(1.2);
 }
@@ -200,12 +197,12 @@
 .pro-app.theme-dark .modal-backdrop,
 .modal-backdrop.settings-backdrop.theme-dark,
 .pro-app.theme-dark .utility-dialog-backdrop {
-  background: rgba(8, 11, 6, .56);
+  background: rgba(0, 0, 0, .5);
 }
 
 .settings-backdrop .settings-center, .pro-app :is(.rename-dialog, .import-flow, .preflight-card) {
   border: 1px solid var(--border-soft);
-  border-radius: 20px;
+  border-radius: 24px;
   box-shadow: 0 40px 100px -20px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.04) inset;
 }
 .settings-backdrop .settings-navigation nav button { border-radius: 10px; transition: color .2s ease, background-color .2s ease; }
@@ -219,7 +216,7 @@
 .settings-backdrop .settings-navigation nav button i {
   transition: background-color .25s ease, color .25s ease, transform .4s var(--ease-spring, ease);
 }
-.settings-backdrop .settings-navigation nav button.active i { background: var(--accent); color: var(--accent-fg); transform: scale(1.08); }
+.settings-backdrop .settings-navigation nav button.active i { background: var(--accent); color: white; transform: scale(1.08); }
 .settings-backdrop .segmented-control button { transition: color .2s ease; }
 .settings-backdrop .segmented-control button.active { color: var(--text); font-weight: 600; }
 .pro-app .transcription-setup .runtime-choice-grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }

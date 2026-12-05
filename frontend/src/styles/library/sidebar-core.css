@@ -83,8 +83,8 @@ body.is-resizing * { transition: none !important; }
 
 /* 属于「app-shell」，为保持层叠顺序放在这里 */
 .pro-app .topbar-button { padding: 0 12px; font-size: 12px; font-weight: 600; color: var(--text); }
-.theme-light .project-sidebar { background: var(--sidebar-bg); }
-.theme-light .project-group-header { background: color-mix(in srgb, var(--surface) 94%, transparent); }
+.theme-light .project-sidebar { background: #faf7ef; }
+.theme-light .project-group-header { background: color-mix(in srgb, #faf7ef 94%, transparent); }
 .active-project-title { min-width: 0; flex: 1; display: grid; gap: 0; }
 
 .project-sidebar {

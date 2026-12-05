@@ -10,7 +10,6 @@ import {
   SUBTITLE_VIRTUALIZE_THRESHOLD,
 } from '../subtitleTableVirtualization';
 import { fmtTime } from '../utils/library';
-import { isReducedMotion } from '../utils/motion';
 
 function SubtitleTable({
   segments, currentTime, activeIdx, onSeek, onInspect, onUpdate, onReplaceAll, onSplit, onMerge,
@@ -55,10 +54,7 @@ function SubtitleTable({
   const [translationVisible, setTranslationVisible] = useState<boolean | null>(null);
   const showTranslation = translationVisible ?? segments.some(segment => Boolean(segment.translated_text));
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(() => new Set());
-  const [clickedIdx, setClickedIdx] = useState<number>(-1);
   const tableRef = useRef<HTMLDivElement>(null);
-  const viewportRef = useRef<HTMLDivElement>(null);
-  const litRowsRef = useRef<HTMLTableRowElement[]>([]);
   const userScrolling = useRef(false);
   const programmaticScroll = useRef(false);
   const userScrollTimer = useRef<number | undefined>(undefined);
@@ -281,49 +277,6 @@ function SubtitleTable({
     setEditField(null);
   };
 
-  const clearRowSpotlight = useCallback(() => {
-    viewportRef.current?.style.setProperty('--mx', '-999px');
-    viewportRef.current?.style.setProperty('--my', '-999px');
-    for (const row of litRowsRef.current) {
-      row.style.removeProperty('--rx');
-      row.style.removeProperty('--ry');
-    }
-    litRowsRef.current = [];
-  }, []);
-
-  const handleTablePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    const viewport = viewportRef.current;
-    if (!viewport || isReducedMotion() || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
-    const viewportRect = viewport.getBoundingClientRect();
-    viewport.style.setProperty('--mx', `${event.clientX - viewportRect.left}px`);
-    viewport.style.setProperty('--my', `${event.clientY - viewportRect.top}px`);
-
-    const target = event.target instanceof Element ? event.target.closest<HTMLTableRowElement>('tr[data-idx]') : null;
-    const nextRows: HTMLTableRowElement[] = [];
-    if (target) {
-      const prev = target.previousElementSibling instanceof HTMLTableRowElement && target.previousElementSibling.dataset.idx ? target.previousElementSibling : null;
-      const next = target.nextElementSibling instanceof HTMLTableRowElement && target.nextElementSibling.dataset.idx ? target.nextElementSibling : null;
-      if (prev) nextRows.push(prev);
-      nextRows.push(target);
-      if (next) nextRows.push(next);
-    }
-
-    for (const oldRow of litRowsRef.current) {
-      if (!nextRows.includes(oldRow)) {
-        oldRow.style.removeProperty('--rx');
-        oldRow.style.removeProperty('--ry');
-      }
-    }
-    for (const row of nextRows) {
-      const rowRect = row.getBoundingClientRect();
-      row.style.setProperty('--rx', `${event.clientX - rowRect.left}px`);
-      row.style.setProperty('--ry', `${event.clientY - rowRect.top}px`);
-    }
-    litRowsRef.current = nextRows;
-  }, []);
-
-  const rippleAnchor = activeIdx >= 0 ? activeIdx : clickedIdx;
-
   const handleTextKey = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === 'Escape') { event.preventDefault(); cancelEdit(); return; }
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -385,40 +338,35 @@ function SubtitleTable({
         </div></details>
       </div>
       {replacePreview && <div className="replace-preview" role="dialog" aria-label="确认全部替换"><div><strong>预览全部替换</strong><span>将在{replaceOriginal ? '原文/整理' : ''}{replaceOriginal && replaceTranslation ? '和' : ''}{replaceTranslation ? '译文' : ''}中修改 {replaceMatchCount} 条字幕，{replaceIncludeLocked ? '包括锁定字幕' : '锁定字幕不会改变'}。此操作可撤销。</span></div><button onClick={() => setReplacePreview(false)}>取消</button><button className="primary" onClick={() => void onReplaceAll(searchText, replaceText, [...(replaceOriginal ? ['clean_text' as const] : []), ...(replaceTranslation ? ['translated_text' as const] : [])], { matchCase: replaceMatchCase, includeLocked: replaceIncludeLocked }).then(() => setReplacePreview(false)).catch(() => undefined)}>确认替换</button></div>}
-      <div className="subtitle-table-viewport" ref={viewportRef}>
-        <div className="subtitle-spotlight-field" aria-hidden="true" />
-        <div className="subtitle-table-scroll" ref={tableRef} onScroll={handleScroll}
-          onPointerMove={handleTablePointerMove} onPointerLeave={clearRowSpotlight}
-          onWheelCapture={markUserScrollIntent} onPointerDownCapture={markUserScrollIntent}
-          onTouchStart={markUserScrollIntent}>
-          <table className="subtitle-table">
-            <thead>
-              <tr>
-                <th className="col-idx">#</th>
-                <th className="col-time">时间</th>
-                <th className="col-text">原文/整理</th>
-                {showTranslation && <th className="col-text">译文</th>}
-                <th className="col-actions"><span className="sr-only">操作</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              {topSpacer > 0 && <tr className="virtual-spacer" aria-hidden="true"><td colSpan={showTranslation ? 5 : 4} style={{ height: topSpacer }}/></tr>}
-              {renderedSegments.map(seg => {
-                const isActive = seg.index === activeIdx;
-                const isNeighbor = rippleAnchor >= 0 && Math.abs(seg.index - rippleAnchor) === 1;
-                const isEditing = seg.index === editingIdx;
-                const displayText = seg.clean_text || seg.raw_text;
-                const duration = seg.end - seg.start;
-                const charsPerSecond = displayText.length / Math.max(duration, .1);
-                const qualityIssue = duration < .35 ? '时长过短' : duration > 8 ? '时长过长' : charsPerSecond > 18 ? '语速过快' : '';
-                return (
-                  <tr key={seg.id}
-                    data-idx={seg.index}
-                    data-segment-id={seg.id}
-                    title={qualityIssue}
-                    onClick={() => setClickedIdx(seg.index)}
-                    className={`${isActive ? 'active-row' : ''} ${isNeighbor ? 'neighbor-row' : ''} ${seg.locked ? 'locked-row' : ''} ${qualityIssue ? 'quality-warning' : ''}`}
-                  >
+      <div className="subtitle-table-scroll" ref={tableRef} onScroll={handleScroll}
+        onWheelCapture={markUserScrollIntent} onPointerDownCapture={markUserScrollIntent}
+        onTouchStart={markUserScrollIntent}>
+        <table className="subtitle-table">
+          <thead>
+            <tr>
+              <th className="col-idx">#</th>
+              <th className="col-time">时间</th>
+              <th className="col-text">原文/整理</th>
+              {showTranslation && <th className="col-text">译文</th>}
+              <th className="col-actions"><span className="sr-only">操作</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            {topSpacer > 0 && <tr className="virtual-spacer" aria-hidden="true"><td colSpan={showTranslation ? 5 : 4} style={{ height: topSpacer }}/></tr>}
+            {renderedSegments.map(seg => {
+              const isActive = seg.index === activeIdx;
+              const isEditing = seg.index === editingIdx;
+              const displayText = seg.clean_text || seg.raw_text;
+              const duration = seg.end - seg.start;
+              const charsPerSecond = displayText.length / Math.max(duration, .1);
+              const qualityIssue = duration < .35 ? '时长过短' : duration > 8 ? '时长过长' : charsPerSecond > 18 ? '语速过快' : '';
+              return (
+                <tr key={seg.id}
+                  data-idx={seg.index}
+                  data-segment-id={seg.id}
+                  title={qualityIssue}
+                  className={`${isActive ? 'active-row' : ''} ${seg.locked ? 'locked-row' : ''} ${qualityIssue ? 'quality-warning' : ''}`}
+                >
                   <td className="col-idx"><span className="subtitle-row-identity"><input type="checkbox" aria-label={`选择第 ${seg.index} 条字幕`} checked={selectedIndices.has(seg.index)} onChange={() => toggleSelected(seg.index)}/><span>{seg.index}</span></span></td>
                   <td className="col-time">
                     {(['start', 'end'] as const).map(field => <span className={`time-line ${field}`} key={field}>
@@ -472,9 +420,8 @@ function SubtitleTable({
               );
             })}
             {bottomSpacer > 0 && <tr className="virtual-spacer" aria-hidden="true"><td colSpan={showTranslation ? 5 : 4} style={{ height: bottomSpacer }}/></tr>}
-            </tbody>
-          </table>
-        </div>
+          </tbody>
+        </table>
       </div>
     </div>
   );

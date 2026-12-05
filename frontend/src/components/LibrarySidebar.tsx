@@ -1,7 +1,6 @@
 import type { MouseEvent as ReactMouseEvent, RefObject } from 'react';
 import type * as api from '../api/backend';
 import type { PlaylistBatchDetail, Project, SegmentSearchHit } from '../types';
-import { resetContainerSpotlight, updateContainerSpotlight } from '../utils/motion';
 import LibraryControls from './LibraryControls';
 import LibraryHeader from './library/LibraryHeader';
 import LibraryProjectGroups from './library/LibraryProjectGroups';
@@ -152,18 +151,6 @@ export default function LibrarySidebar({
   return (
     <aside
       className={`project-sidebar ${compactLibrary ? 'library-list-view' : ''} ${layoutSwap ? 'layout-swap' : ''}`}
-      onPointerMove={event => {
-        if (!motionEnabled) return;
-        updateContainerSpotlight(
-          event.currentTarget,
-          '.library-overview > div, .project-card',
-          event.clientX,
-          event.clientY,
-        );
-      }}
-      onPointerLeave={event => {
-        resetContainerSpotlight(event.currentTarget, '.library-overview > div, .project-card');
-      }}
     >
       <LibraryHeader
         youtubeEnabled={youtubeEnabled}

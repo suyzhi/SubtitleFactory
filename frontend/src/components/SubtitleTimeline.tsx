@@ -117,7 +117,7 @@ export default function SubtitleTimeline({ projectId, segments, currentTime, dur
               return <span key={value} style={{ left: `${value / total * 100}%` }}>{formatTime(value)}</span>;
             })}
           </div>
-          <WaveformCanvas peaks={waveform.peaks} offset={waveform.offset} duration={waveform.duration} total={total} currentTime={currentTime}/>
+          <WaveformCanvas peaks={waveform.peaks} offset={waveform.offset} duration={waveform.duration} total={total}/>
           <TimelineSegments segments={segments} total={total} currentTime={currentTime} activeId={active?.id} onSeek={onSeek} onUpdateTime={onUpdateTime}/>
           <div className="timeline-playhead" style={{ left: `${Math.min(100, currentTime / total * 100)}%` }} />
         </div>
@@ -127,17 +127,9 @@ export default function SubtitleTimeline({ projectId, segments, currentTime, dur
   );
 }
 
-function WaveformCanvas({ peaks, offset, duration, total, currentTime }: { peaks: number[]; offset: number; duration: number; total: number; currentTime: number }) {
+function WaveformCanvas({ peaks, offset, duration, total }: { peaks: number[]; offset: number; duration: number; total: number }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [skinVersion, setSkinVersion] = useState(0);
   useEffect(() => {
-    if (typeof MutationObserver === 'undefined') return;
-    const observer = new MutationObserver(() => setSkinVersion(v => v + 1));
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-skin'] });
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    void skinVersion;
     const canvas = canvasRef.current;
     if (!canvas || !peaks.length) return;
     const render = () => {
@@ -149,44 +141,19 @@ function WaveformCanvas({ peaks, offset, duration, total, currentTime }: { peaks
       if (!context) return;
       context.scale(ratio, ratio);
       context.clearRect(0, 0, rect.width, rect.height);
+      context.fillStyle = 'rgba(91, 140, 255, .42)';
       const middle = rect.height / 2;
-      const isClassic =
-        Boolean(canvas.closest('.skin-classic')) ||
-        document.documentElement.dataset.skin === 'classic';
-      if (isClassic) {
-        context.fillStyle = 'rgba(91, 140, 255, .42)';
-        for (let x = 0; x < rect.width; x += 1) {
-          const peak = peaks[Math.min(peaks.length - 1, Math.floor(x / rect.width * peaks.length))] || 0;
-          const height = Math.max(1, peak * middle * .9);
-          context.fillRect(x, middle - height, 1, height * 2);
-        }
-        return;
-      }
-      const step = 6;
-      const safeDuration = Math.max(duration, 0.001);
-      context.fillStyle = 'rgba(153, 164, 84, 0.18)';
-      context.fillRect(0, middle - 0.5, rect.width, 1);
-
-      for (let x = 0; x < rect.width; x += step) {
-        const progress = x / Math.max(1, rect.width);
-        const peak = peaks[Math.min(peaks.length - 1, Math.floor(progress * peaks.length))] || 0;
-        const height = Math.max(2.5, peak * middle * 0.88);
-        const cx = x + step * 0.5;
-        const localTime = offset + progress * safeDuration;
-        context.fillStyle = localTime <= currentTime ? 'rgba(207, 199, 112, 0.88)' : 'rgba(110, 127, 73, 0.52)';
-        context.beginPath();
-        context.moveTo(cx, middle - height);
-        context.lineTo(cx + 2.4, middle + height * 0.65);
-        context.lineTo(cx - 2.4, middle + height * 0.65);
-        context.closePath();
-        context.fill();
+      for (let x = 0; x < rect.width; x += 1) {
+        const peak = peaks[Math.min(peaks.length - 1, Math.floor(x / rect.width * peaks.length))] || 0;
+        const height = Math.max(1, peak * middle * .9);
+        context.fillRect(x, middle - height, 1, height * 2);
       }
     };
     render();
     const observer = new ResizeObserver(render);
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [currentTime, duration, offset, peaks, skinVersion]);
+  }, [peaks]);
   return <canvas ref={canvasRef} className="timeline-waveform" aria-hidden="true" style={{ left: `${offset / total * 100}%`, right: 'auto', width: `${Math.min(100 - offset / total * 100, duration / total * 100)}%` }}/>
 }
 

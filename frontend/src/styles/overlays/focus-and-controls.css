@@ -3,8 +3,8 @@
 .player-subtitle-menu input:focus-visible,
 .player-subtitle-menu .app-select-trigger:focus-visible,
 .player-subtitle-menu button:focus-visible {
-  outline-color: #cfc770;
-  box-shadow: 0 0 0 3px rgba(207, 199, 112, .24);
+  outline-color: #ff8a70;
+  box-shadow: 0 0 0 3px rgba(255,138,112,.24);
 }
 
 /* 属于「app-shell」，为保持层叠顺序放在这里 */
@@ -35,7 +35,7 @@
 
 /* 属于「app-shell」，为保持层叠顺序放在这里 */
 .pro-app.theme-dark :is(.topbar-button, .icon-action, .task-status-pill) {
-  background: color-mix(in srgb, var(--surface-2) 84%, transparent);
+  background: color-mix(in srgb, #3a342c 70%, transparent);
   box-shadow: none;
 }
 
@@ -94,7 +94,7 @@
   padding: 0 30px 0 11px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%236c7a56' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 11px center;
+  background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238a7e70' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 11px center;
   color: var(--text);
   box-shadow: var(--shadow-xs);
   cursor: pointer;
@@ -141,14 +141,14 @@
   max-height: calc(100vh - 48px);
   overflow: auto;
   padding: 22px;
-  border: 1px solid var(--border);
+  border: 1px solid #3a424f;
   border-radius: var(--radius-lg);
-  background: var(--elevated);
+  background: #191d24;
   box-shadow: 0 28px 80px rgba(0,0,0,.6), 0 4px 20px rgba(0,0,0,.3);
   animation: menu-in .22s ease-out;
 }
-.theme-light .modal-card { background: var(--elevated); border-color: var(--border); }
-.theme-light .studio-toast { background: var(--elevated); color: var(--text); border-color: var(--border); }
+.theme-light .modal-card { background: #fffefb; border-color: var(--border); }
+.theme-light .studio-toast { background: #fffefb; color: var(--text); border-color: var(--border); }
 
 .link-popover {
   position: absolute;
@@ -304,9 +304,9 @@ html.theme-revealing *, html.theme-revealing *::before, html.theme-revealing *::
 
 .context-menu button:hover:not(:disabled) {
   background: var(--accent);
-  color: var(--accent-fg);
+  color: white;
   transform: translateX(2px);
-  box-shadow: none;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .context-menu button.danger { color: var(--red); }
 
