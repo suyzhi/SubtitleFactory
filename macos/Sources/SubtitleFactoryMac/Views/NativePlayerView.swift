@@ -1,0 +1,898 @@
+import AVFoundation
+import AppKit
+import SwiftUI
+
+final class PlayerLayerNSView: NSView {
+    let playerLayer = AVPlayerLayer()
+
+    private static let disabledActions: [String: CAAction] = [
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "frame": NSNull(),
+        "transform": NSNull(),
+        "sublayerTransform": NSNull(),
+        "contentsRect": NSNull(),
+        "cornerRadius": NSNull(),
+        "maskedCorners": NSNull(),
+        "backgroundColor": NSNull(),
+        "opacity": NSNull()
+    ]
+
+    private var canonicalVideoSize = CGSize(width: 1280, height: 720)
+    private var topRadius: CGFloat = 18
+    private var bottomRadius: CGFloat = 0
+    private weak var observedItem: AVPlayerItem?
+    private var presentationSizeObserver: NSKeyValueObservation?
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.actions = Self.disabledActions
+        layer?.masksToBounds = true
+        layer?.cornerCurve = .continuous
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 1.0).cgColor
+
+        playerLayer.videoGravity = .resizeAspect
+        playerLayer.backgroundColor = NSColor.clear.cgColor
+        playerLayer.actions = Self.disabledActions
+        playerLayer.bounds = CGRect(origin: .zero, size: canonicalVideoSize)
+        layer?.addSublayer(playerLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        presentationSizeObserver?.invalidate()
+    }
+
+    func update(player: AVPlayer, topCornerRadius: CGFloat, bottomCornerRadius: CGFloat) {
+        if playerLayer.player !== player {
+            playerLayer.player = player
+        }
+        syncPresentationSizeObserver(for: player.currentItem)
+        let cornersChanged = abs(topRadius - topCornerRadius) > 0.1 || abs(bottomRadius - bottomCornerRadius) > 0.1
+        topRadius = topCornerRadius
+        bottomRadius = bottomCornerRadius
+        if cornersChanged {
+            applyLayerTransformAndCorners()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        syncPresentationSizeObserver(for: playerLayer.player?.currentItem)
+        applyLayerTransformAndCorners()
+    }
+
+    private func syncPresentationSizeObserver(for item: AVPlayerItem?) {
+        guard observedItem !== item else { return }
+        presentationSizeObserver?.invalidate()
+        presentationSizeObserver = nil
+        observedItem = item
+        guard let item else { return }
+        if item.presentationSize.width > 16 && item.presentationSize.height > 16 {
+            canonicalVideoSize = item.presentationSize
+        }
+        presentationSizeObserver = item.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
+            let size = item.presentationSize
+            guard size.width > 16 && size.height > 16 else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.observedItem === item, self.canonicalVideoSize != size else { return }
+                self.canonicalVideoSize = size
+                self.applyLayerTransformAndCorners()
+            }
+        }
+    }
+
+    private static func disableActionsRecursively(on sublayer: CALayer) {
+        sublayer.actions = disabledActions
+        if let children = sublayer.sublayers {
+            for child in children {
+                disableActionsRecursively(on: child)
+            }
+        }
+    }
+
+    private func applyLayerTransformAndCorners() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if let rootLayer = layer {
+            rootLayer.actions = Self.disabledActions
+            rootLayer.masksToBounds = true
+            rootLayer.cornerCurve = .continuous
+            let effectiveRadius = max(topRadius, bottomRadius)
+            rootLayer.cornerRadius = effectiveRadius
+            if effectiveRadius <= 0.5 {
+                rootLayer.maskedCorners = []
+            } else if bottomRadius <= 0.5 {
+                rootLayer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+            } else {
+                rootLayer.maskedCorners = [
+                    .layerMinXMinYCorner,
+                    .layerMaxXMinYCorner,
+                    .layerMinXMaxYCorner,
+                    .layerMaxXMaxYCorner
+                ]
+            }
+        }
+
+        Self.disableActionsRecursively(on: playerLayer)
+        let cw = max(canonicalVideoSize.width, 1)
+        let ch = max(canonicalVideoSize.height, 1)
+        let targetBounds = CGRect(x: 0, y: 0, width: cw, height: ch)
+        if playerLayer.bounds != targetBounds {
+            playerLayer.bounds = targetBounds
+        }
+
+        let w = bounds.width
+        let h = bounds.height
+        if w > 0.5 && h > 0.5 {
+            let scale = min(w / cw, h / ch)
+            playerLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            playerLayer.transform = CATransform3DMakeScale(scale, scale, 1.0)
+        }
+
+        CATransaction.commit()
+    }
+}
+
+struct PlayerLayerRepresentable: NSViewRepresentable {
+    let player: AVPlayer
+    let topCornerRadius: CGFloat
+    let bottomCornerRadius: CGFloat
+
+    func makeNSView(context: Context) -> PlayerLayerNSView {
+        let view = PlayerLayerNSView()
+        view.update(player: player, topCornerRadius: topCornerRadius, bottomCornerRadius: bottomCornerRadius)
+        return view
+    }
+
+    func updateNSView(_ nsView: PlayerLayerNSView, context: Context) {
+        nsView.update(player: player, topCornerRadius: topCornerRadius, bottomCornerRadius: bottomCornerRadius)
+    }
+}
+
+struct PlayerHUDFeedback: Equatable {
+    let id = UUID()
+    let icon: String
+    let text: String
+}
+
+@MainActor
+final class PlayerTimeModel: ObservableObject {
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+}
+
+@MainActor
+final class PlayerController: ObservableObject {
+    let player = AVPlayer()
+    let timeModel = PlayerTimeModel()
+    @Published var isPlaying = false
+    @Published var playbackRate: Float = 1.0
+    @Published var isMuted = false
+    @Published var hudFeedback: PlayerHUDFeedback?
+    @Published private(set) var activeSegmentIndex: Int?
+
+    var currentTime: Double { timeModel.currentTime }
+    var duration: Double { timeModel.duration }
+
+    private var sortedSegments: [SubtitleSegment] = []
+    private var loadedURL: URL?
+    private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
+    private var isScrubbing = false
+    private var hudTask: Task<Void, Never>?
+
+    init() {
+        let interval = CMTime(seconds: 0.05, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            let sec = time.seconds
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let playing = self.player.rate != 0
+                if self.isPlaying != playing {
+                    self.isPlaying = playing
+                }
+                if !self.isScrubbing, sec.isFinite,
+                   (playing || abs(self.timeModel.currentTime - sec) >= 0.02) {
+                    self.timeModel.currentTime = sec
+                    let newIdx = self.resolveActiveSegmentIndex(at: sec + 0.015)
+                    if self.activeSegmentIndex != newIdx {
+                        self.activeSegmentIndex = newIdx
+                    }
+                }
+                if let itemDuration = self.player.currentItem?.duration.seconds,
+                   itemDuration.isFinite && itemDuration > 0,
+                   abs(self.timeModel.duration - itemDuration) >= 0.02 {
+                    self.timeModel.duration = itemDuration
+                }
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                if self?.isPlaying == true {
+                    self?.isPlaying = false
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let observer = timeObserver {
+            player.removeTimeObserver(observer)
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+    }
+
+    func updateSegments(_ segments: [SubtitleSegment]) {
+        sortedSegments = segments.sorted {
+            if $0.start != $1.start { return $0.start < $1.start }
+            return $0.index < $1.index
+        }
+        let newIdx = resolveActiveSegmentIndex(at: timeModel.currentTime + 0.015)
+        if activeSegmentIndex != newIdx {
+            activeSegmentIndex = newIdx
+        }
+    }
+
+    private func resolveActiveSegmentIndex(at time: Double) -> Int? {
+        guard !sortedSegments.isEmpty else { return nil }
+        var low = 0
+        var high = sortedSegments.count - 1
+        var candidate = -1
+        while low <= high {
+            let mid = (low + high) / 2
+            if sortedSegments[mid].start <= time {
+                candidate = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        guard candidate >= 0 else { return nil }
+        var cursor = candidate
+        var scanned = 0
+        while cursor >= 0 && scanned < 12 {
+            let seg = sortedSegments[cursor]
+            if time >= seg.start && time <= seg.end {
+                return seg.index
+            }
+            if seg.end + 2.0 < time && cursor < candidate - 2 {
+                break
+            }
+            cursor -= 1
+            scanned += 1
+        }
+        return nil
+    }
+
+    func load(url: URL?) {
+        guard loadedURL != url else { return }
+        loadedURL = url
+        timeModel.currentTime = 0
+        timeModel.duration = 0
+        isPlaying = false
+        activeSegmentIndex = resolveActiveSegmentIndex(at: 0.015)
+        guard let url else {
+            player.replaceCurrentItem(with: nil)
+            return
+        }
+        let item = AVPlayerItem(url: url)
+        player.replaceCurrentItem(with: item)
+    }
+
+    func togglePlayPause() {
+        if player.rate != 0 {
+            pause()
+        } else {
+            play()
+        }
+    }
+
+    func play() {
+        if duration > 0 && currentTime >= duration - 0.1 {
+            seek(to: 0)
+        }
+        player.playImmediately(atRate: playbackRate)
+        isPlaying = true
+    }
+
+    func pause() {
+        if player.rate != 0 {
+            player.pause()
+        }
+        isPlaying = false
+    }
+
+    func showHUD(icon: String, text: String, durationSeconds: Double = 0.72) {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+            hudFeedback = PlayerHUDFeedback(icon: icon, text: text)
+        }
+        hudTask?.cancel()
+        hudTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(durationSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                self?.hudFeedback = nil
+            }
+        }
+    }
+
+    func seek(to seconds: Double) {
+        let clamped = max(0, duration > 0 ? min(seconds, duration) : seconds)
+        timeModel.currentTime = clamped
+        let newIdx = resolveActiveSegmentIndex(at: clamped + 0.015)
+        if activeSegmentIndex != newIdx {
+            activeSegmentIndex = newIdx
+        }
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func jump(by delta: Double) {
+        seek(to: currentTime + delta)
+    }
+
+    func setRate(_ rate: Float) {
+        playbackRate = rate
+        if player.rate != 0 {
+            player.rate = rate
+        }
+    }
+
+    func toggleMute() {
+        isMuted.toggle()
+        player.isMuted = isMuted
+    }
+
+    func setScrubbing(_ active: Bool) {
+        isScrubbing = active
+    }
+}
+
+struct NativePlayerView: View {
+    @ObservedObject var controller: PlayerController
+    let videoURL: URL?
+    let activeSegment: SubtitleSegment?
+    @Binding var styleConfig: SubtitleStyleConfig
+    let isTheaterMode: Bool
+    let isFullscreen: Bool
+    let isCompactPreview: Bool
+    let cornerRadius: CGFloat
+    let videoHeight: CGFloat
+    let chromeHeight: CGFloat
+    let hideVideoCanvas: Bool
+    let onToggleTheater: () -> Void
+    let onToggleFullscreen: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.heroGeometryTracker) private var geometryTracker
+    @State private var immersiveControlsVisible: Bool = true
+    @State private var controlsHideTask: Task<Void, Never>?
+
+    private var isImmersive: Bool {
+        isFullscreen || isTheaterMode
+    }
+
+    private var showImmersiveChrome: Bool {
+        immersiveControlsVisible || !controller.isPlaying
+    }
+
+    private var chromeFraction: CGFloat {
+        min(max(chromeHeight / 50.5, 0), 1)
+    }
+
+    private var stageTopCornerRadius: CGFloat {
+        isImmersive ? 0 : max(cornerRadius, 0)
+    }
+
+    private var stageBottomCornerRadius: CGFloat {
+        isImmersive ? 0 : (chromeHeight > 2.0 ? 0 : max(cornerRadius, 0))
+    }
+
+    var body: some View {
+        let ch = max(chromeHeight, 0)
+        let frac = chromeFraction
+        let dividerH = min(2.5, ch)
+        let barH = max(ch - dividerH, 0)
+
+        VStack(spacing: 0) {
+            videoStageArea
+                .frame(height: max(videoHeight, 1))
+
+            if ch > 0.5 {
+                PlayerDockedProgressBar(
+                    timeModel: controller.timeModel,
+                    trackColor: ThemePalette.surfaceInset(for: colorScheme)
+                )
+                .frame(height: dividerH)
+                .opacity(frac)
+
+                transportBar(inImmersiveOverlay: false)
+                    .frame(height: 48)
+                    .frame(height: barH, alignment: .top)
+                    .clipped()
+                    .opacity(frac)
+                    .background(ThemePalette.surface(for: colorScheme))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(isImmersive ? Color.black : ThemePalette.surface(for: colorScheme))
+        .clipShape(RoundedRectangle(cornerRadius: max(cornerRadius, 0), style: .continuous))
+        .overlay {
+            if !isImmersive {
+                RoundedRectangle(cornerRadius: max(cornerRadius, 0), style: .continuous)
+                    .strokeBorder(ThemePalette.cardStroke(for: colorScheme), lineWidth: 1)
+            }
+        }
+        .shadow(
+            color: isImmersive ? .clear : ThemePalette.cardShadow(for: colorScheme),
+            radius: isImmersive ? 0 : (isCompactPreview ? 8 : 10),
+            x: 0,
+            y: isImmersive ? 0 : 3
+        )
+        .onChange(of: isImmersive) { _, entering in
+            if entering {
+                wakeImmersiveControls()
+            } else {
+                controlsHideTask?.cancel()
+                immersiveControlsVisible = true
+            }
+        }
+        .onChange(of: controller.isPlaying) { _, playing in
+            if isImmersive && playing {
+                scheduleControlsHide()
+            } else if !playing {
+                controlsHideTask?.cancel()
+                immersiveControlsVisible = true
+            }
+        }
+    }
+
+    private var videoStageArea: some View {
+        ZStack {
+            if videoURL != nil {
+                PlayerLayerRepresentable(
+                    player: controller.player,
+                    topCornerRadius: stageTopCornerRadius,
+                    bottomCornerRadius: stageBottomCornerRadius
+                )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                        controller.togglePlayPause()
+                    }
+                    if !isCompactPreview {
+                        controller.showHUD(
+                            icon: controller.isPlaying ? "play.fill" : "pause.fill",
+                            text: controller.isPlaying ? "播放" : "暂停"
+                        )
+                    }
+                    if isImmersive {
+                        wakeImmersiveControls()
+                    }
+                }
+            } else {
+                ZStack {
+                    Color(red: 0.07, green: 0.08, blue: 0.10)
+                    VStack(spacing: isCompactPreview ? 6 : 10) {
+                        Image(systemName: "film.stack")
+                            .font(.system(size: isCompactPreview ? 22 : 36, weight: .light))
+                            .foregroundStyle(.white.opacity(0.45))
+                        if !isCompactPreview {
+                            Text("当前项目尚未加载本地视频")
+                                .font(.headline)
+                                .foregroundStyle(.white.opacity(0.78))
+                            Text("可打开右上角「任务与工具」检查媒体状态")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                    }
+                }
+                .clipShape(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: stageTopCornerRadius,
+                        bottomLeadingRadius: stageBottomCornerRadius,
+                        bottomTrailingRadius: stageBottomCornerRadius,
+                        topTrailingRadius: stageTopCornerRadius,
+                        style: .continuous
+                    )
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .opacity(hideVideoCanvas ? 0 : 1)
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("rootWindowSpace"))
+        } action: { rect in
+            if rect.width > 1 && rect.height > 1 {
+                geometryTracker.studioVideoRect = rect
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let seg = activeSegment, styleConfig.overlayMode != .off, !hideVideoCanvas {
+                subtitleOverlay(for: seg)
+                    .padding(.horizontal, isImmersive ? 48 : (isCompactPreview ? 12 : 24))
+                    .padding(
+                        .bottom,
+                        isImmersive
+                            ? styleConfig.bottomOffset + (showImmersiveChrome ? 86 : 28)
+                            : (isCompactPreview ? 8 : styleConfig.bottomOffset)
+                    )
+                    .animation(ThemePalette.Spring.snappy, value: showImmersiveChrome)
+                    .transaction { if !isImmersive { $0.animation = nil } }
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if isCompactPreview && videoURL != nil {
+                let compactPlayAlpha = max(0, 1.0 - chromeFraction * 1.4)
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.76)) {
+                        controller.togglePlayPause()
+                    }
+                } label: {
+                    Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 22, height: 22)
+                        .background(.black.opacity(0.62), in: Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
+                        )
+                }
+                .buttonStyle(.plain)
+                .padding(7)
+                .opacity(compactPlayAlpha)
+                .help(controller.isPlaying ? "暂停预览" : "播放预览")
+                .transaction { $0.animation = nil }
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if let hud = controller.hudFeedback, !isCompactPreview {
+                HStack(spacing: 6) {
+                    Image(systemName: hud.icon)
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(hud.text)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6.5)
+                .background(.black.opacity(0.68), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(.white.opacity(0.14), lineWidth: 0.8)
+                )
+                .padding(isImmersive ? 22 : 14)
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if isImmersive && showImmersiveChrome {
+                Button(action: isFullscreen ? onToggleFullscreen : onToggleTheater) {
+                    Label(
+                        isFullscreen ? "退出全屏" : "退出剧场模式",
+                        systemImage: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "rectangle.compress.vertical"
+                    )
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .background(.black.opacity(0.62), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.8)
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, isFullscreen ? 20 : 86)
+                .padding(.top, isFullscreen ? 20 : 12)
+                .help(isFullscreen ? "退出全屏 (F / Esc)" : "退出剧场模式 (T / Esc)")
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if isImmersive && showImmersiveChrome {
+                transportBar(inImmersiveOverlay: true)
+                    .environment(\.colorScheme, .dark)
+                    .frame(height: 50)
+                    .frame(maxWidth: 780)
+                    .background(Color(red: 0.11, green: 0.12, blue: 0.15).opacity(0.86), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(.white.opacity(0.18), lineWidth: 0.8)
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 18, y: 6)
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 22)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .onContinuousHover { phase in
+            guard isImmersive else { return }
+            switch phase {
+            case .active:
+                wakeImmersiveControls()
+            case .ended:
+                scheduleControlsHide()
+            }
+        }
+    }
+
+    private func wakeImmersiveControls() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            immersiveControlsVisible = true
+        }
+        if controller.isPlaying {
+            scheduleControlsHide()
+        } else {
+            controlsHideTask?.cancel()
+        }
+    }
+
+    private func scheduleControlsHide() {
+        controlsHideTask?.cancel()
+        guard isImmersive && controller.isPlaying else { return }
+        controlsHideTask = Task { [weak controller] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, controller?.isPlaying == true else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    immersiveControlsVisible = false
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func subtitleOverlay(for seg: SubtitleSegment) -> some View {
+        let scale: Double = isImmersive ? 1.32 : (isCompactPreview ? 0.44 : 1.0)
+        let origSize: Double = isCompactPreview
+            ? min(max(styleConfig.originalFontSize * scale, 7.5), 9.5)
+            : styleConfig.originalFontSize * scale
+        let transSize: Double = isCompactPreview
+            ? min(max(styleConfig.translatedFontSize * scale, 6.5), 8.5)
+            : styleConfig.translatedFontSize * scale
+        let orig = seg.primaryDisplayText
+        let trans = seg.translatedText
+        let showOrig = (styleConfig.overlayMode == .bilingual || styleConfig.overlayMode == .original) && !orig.isEmpty
+        let showTrans = (styleConfig.overlayMode == .bilingual || styleConfig.overlayMode == .translated) && !trans.isEmpty
+
+        if showOrig || showTrans {
+            VStack(spacing: isImmersive ? 6 : (isCompactPreview ? 1.5 : 4)) {
+                if showOrig {
+                    Text(orig)
+                        .font(.system(size: origSize, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(isCompactPreview ? 2 : nil)
+                        .minimumScaleFactor(isCompactPreview ? 0.78 : 1.0)
+                }
+                if showTrans {
+                    Text(trans)
+                        .font(.system(size: transSize, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(isCompactPreview ? 2 : nil)
+                        .minimumScaleFactor(isCompactPreview ? 0.78 : 1.0)
+                }
+            }
+            .padding(.horizontal, isImmersive ? 18 : (isCompactPreview ? 7 : 14))
+            .padding(.vertical, isImmersive ? 10 : (isCompactPreview ? 3.5 : 8))
+            .background(
+                .black.opacity(styleConfig.backgroundOpacity),
+                in: RoundedRectangle(cornerRadius: isCompactPreview ? 6 : 10, style: .continuous)
+            )
+            .shadow(
+                color: styleConfig.enableShadow ? .black.opacity(0.35) : .clear,
+                radius: styleConfig.enableShadow ? 6 : 0,
+                y: styleConfig.enableShadow ? 2 : 0
+            )
+        }
+    }
+
+    private func transportBar(inImmersiveOverlay: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.72)) {
+                    controller.togglePlayPause()
+                }
+            } label: {
+                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 30, height: 30)
+                    .background(ThemePalette.accent, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(videoURL == nil)
+            .opacity(videoURL == nil ? 0.5 : 1.0)
+            .help(controller.isPlaying ? "暂停 (Space)" : "播放 (Space)")
+
+            Button {
+                controller.jump(by: -5)
+            } label: {
+                Image(systemName: "gobackward.5")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(inImmersiveOverlay ? .white : .primary)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.borderless)
+            .disabled(videoURL == nil)
+            .help("快退 5 秒 (←，按住 Shift 快退 1 秒)")
+
+            Button {
+                controller.jump(by: 5)
+            } label: {
+                Image(systemName: "goforward.5")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(inImmersiveOverlay ? .white : .primary)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.borderless)
+            .disabled(videoURL == nil)
+            .help("快进 5 秒 (→，按住 Shift 快进 1 秒)")
+
+            PlayerTimelineScrubberView(
+                controller: controller,
+                timeModel: controller.timeModel,
+                isDisabled: videoURL == nil,
+                inImmersiveOverlay: inImmersiveOverlay
+            )
+
+            Menu {
+                ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                    Button {
+                        controller.setRate(rate)
+                    } label: {
+                        HStack {
+                            Text("\(String(format: "%.2g", rate))×")
+                            if controller.playbackRate == rate {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Text("\(String(format: "%.2g", controller.playbackRate))×")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(inImmersiveOverlay ? Color.white.opacity(0.85) : Color.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Menu {
+                ForEach(PlayerSubtitleOverlayMode.allCases) { mode in
+                    Button {
+                        styleConfig.overlayMode = mode
+                    } label: {
+                        HStack {
+                            Text(mode.rawValue)
+                            if styleConfig.overlayMode == mode {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: styleConfig.overlayMode == .off ? "captions.bubble" : "captions.bubble.fill")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(styleConfig.overlayMode == .off ? (inImmersiveOverlay ? Color.white.opacity(0.7) : Color.secondary) : ThemePalette.accent)
+                    .frame(width: 24, height: 24)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("切换播放器叠加字幕显示")
+
+            Button {
+                controller.toggleMute()
+            } label: {
+                Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(controller.isMuted ? (inImmersiveOverlay ? Color.white.opacity(0.6) : Color.secondary) : (inImmersiveOverlay ? Color.white : Color.primary))
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.borderless)
+            .help(controller.isMuted ? "取消静音 (M)" : "静音 (M)")
+
+            if !isFullscreen {
+                Button(action: onToggleTheater) {
+                    Image(systemName: "rectangle.topthird.inset.filled")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(isTheaterMode ? ThemePalette.accent : (inImmersiveOverlay ? .white : .primary))
+                        .frame(width: 26, height: 24)
+                        .background(
+                            isTheaterMode ? ThemePalette.accent.opacity(inImmersiveOverlay ? 0.22 : 0.12) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                }
+                .buttonStyle(.borderless)
+                .help(isTheaterMode ? "退出剧场模式 (T)" : "剧场模式 (T)")
+            }
+
+            Button(action: onToggleFullscreen) {
+                Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(inImmersiveOverlay ? .white : .primary)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.borderless)
+            .help(isFullscreen ? "退出全屏 (F / Esc)" : "全屏播放 (F)")
+        }
+        .padding(.horizontal, inImmersiveOverlay ? 16 : 14)
+    }
+}
+
+private struct PlayerDockedProgressBar: View {
+    @ObservedObject var timeModel: PlayerTimeModel
+    let trackColor: Color
+
+    var body: some View {
+        let ratio = timeModel.duration > 0
+            ? min(max(timeModel.currentTime / timeModel.duration, 0), 1)
+            : 0
+
+        ZStack(alignment: .leading) {
+            Rectangle().fill(trackColor)
+            Rectangle()
+                .fill(ThemePalette.accent)
+                .scaleEffect(x: CGFloat(ratio), y: 1, anchor: .leading)
+        }
+    }
+}
+
+private struct PlayerTimelineScrubberView: View {
+    let controller: PlayerController
+    @ObservedObject var timeModel: PlayerTimeModel
+    let isDisabled: Bool
+    let inImmersiveOverlay: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(formatTimestamp(timeModel.currentTime))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(inImmersiveOverlay ? Color.white.opacity(0.78) : Color.secondary)
+
+            Slider(
+                value: Binding(
+                    get: { timeModel.currentTime },
+                    set: { newVal in controller.seek(to: newVal) }
+                ),
+                in: 0...max(timeModel.duration, 0.1),
+                onEditingChanged: { editing in
+                    controller.setScrubbing(editing)
+                }
+            )
+            .controlSize(.small)
+            .disabled(isDisabled)
+
+            Text(formatTimestamp(timeModel.duration))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(inImmersiveOverlay ? Color.white.opacity(0.78) : Color.secondary)
+        }
+    }
+}

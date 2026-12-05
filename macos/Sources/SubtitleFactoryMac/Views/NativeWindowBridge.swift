@@ -1,0 +1,359 @@
+import AppKit
+import SwiftUI
+
+final class HeroGeometryTracker: @unchecked Sendable {
+    var coverFrames: [String: CGRect] = [:]
+    var studioVideoRect: CGRect = .zero
+}
+
+private struct HeroGeometryTrackerKey: EnvironmentKey {
+    static let defaultValue = HeroGeometryTracker()
+}
+
+extension EnvironmentValues {
+    var heroGeometryTracker: HeroGeometryTracker {
+        get { self[HeroGeometryTrackerKey.self] }
+        set { self[HeroGeometryTrackerKey.self] = newValue }
+    }
+}
+
+/// Keeps the unified NSToolbar clean by hiding the bottom hairline separator
+/// and bridges Theater & Fullscreen state with the host NSWindow.
+struct UnifiedWindowPolisher: NSViewRepresentable {
+    var isTheaterMode: Bool = false
+    var isPlayerFullscreen: Bool = false
+    var onSystemExitFullScreen: (() -> Void)? = nil
+
+    func makeNSView(context: Context) -> PolisherView {
+        PolisherView()
+    }
+
+    func updateNSView(_ nsView: PolisherView, context: Context) {
+        nsView.onSystemExitFullScreen = onSystemExitFullScreen
+        if let window = nsView.window {
+            window.titlebarSeparatorStyle = .none
+            let immersive = isTheaterMode || isPlayerFullscreen
+            window.titlebarAppearsTransparent = immersive
+            window.isMovableByWindowBackground = isTheaterMode && !isPlayerFullscreen
+            nsView.syncFullscreen(isPlayerFullscreen, window: window)
+        }
+    }
+
+    final class PolisherView: NSView {
+        var onSystemExitFullScreen: (() -> Void)?
+        private var lastAppliedFullscreen: Bool = false
+        private var wasWindowAlreadyFullScreen: Bool = false
+        private var exitObserver: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let exitObserver {
+                NotificationCenter.default.removeObserver(exitObserver)
+                self.exitObserver = nil
+            }
+            guard let window else { return }
+            window.titlebarSeparatorStyle = .none
+            exitObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willExitFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.lastAppliedFullscreen else { return }
+                    self.lastAppliedFullscreen = false
+                    self.onSystemExitFullScreen?()
+                }
+            }
+        }
+
+        func syncFullscreen(_ requested: Bool, window: NSWindow) {
+            guard requested != lastAppliedFullscreen else { return }
+            lastAppliedFullscreen = requested
+            guard ProcessInfo.processInfo.environment["SUBTITLE_FACTORY_DEBUG_SNAPSHOT_DIR"] == nil else {
+                return
+            }
+            if requested {
+                wasWindowAlreadyFullScreen = window.styleMask.contains(.fullScreen)
+                if !wasWindowAlreadyFullScreen {
+                    DispatchQueue.main.async {
+                        window.toggleFullScreen(nil)
+                    }
+                }
+            } else {
+                if !wasWindowAlreadyFullScreen && window.styleMask.contains(.fullScreen) {
+                    DispatchQueue.main.async {
+                        window.toggleFullScreen(nil)
+                    }
+                }
+            }
+        }
+
+        deinit {
+            if let exitObserver {
+                NotificationCenter.default.removeObserver(exitObserver)
+            }
+        }
+    }
+}
+
+/// Configures the standalone Settings NSWindow with native macOS traffic lights,
+/// hidden titlebar chrome, and background dragging.
+struct SettingsWindowPolisher: NSViewRepresentable {
+    func makeNSView(context: Context) -> PolisherView {
+        PolisherView()
+    }
+
+    func updateNSView(_ nsView: PolisherView, context: Context) {
+        if let window = nsView.window {
+            Self.configure(window)
+        }
+    }
+
+    static func configure(_ window: NSWindow) {
+        window.identifier = NSUserInterfaceItemIdentifier("subtitle-factory-settings-window")
+        window.title = "设置"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.isMovableByWindowBackground = true
+        window.standardWindowButton(.closeButton)?.isHidden = false
+        window.standardWindowButton(.closeButton)?.isEnabled = true
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = false
+        window.standardWindowButton(.zoomButton)?.isEnabled = false
+    }
+
+    final class PolisherView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                SettingsWindowPolisher.configure(window)
+            }
+        }
+    }
+}
+
+/// Optional offscreen-safe AppKit snapshotter activated ONLY when
+/// `SUBTITLE_FACTORY_DEBUG_SNAPSHOT_DIR` is set in the environment.
+@MainActor
+enum WindowDebugSnapshotter {
+    private static var hasStarted = false
+
+    static func startIfRequested(store: BackendStore) {
+        guard !hasStarted else { return }
+        guard let outputDirPath = ProcessInfo.processInfo.environment["SUBTITLE_FACTORY_DEBUG_SNAPSHOT_DIR"],
+              !outputDirPath.isEmpty else {
+            return
+        }
+        hasStarted = true
+        let outputDir = URL(fileURLWithPath: outputDirPath, isDirectory: true)
+        try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        Task { @MainActor in
+            let bootStart = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<240 {
+                if store.connectionState == .connected && !store.projects.isEmpty { break }
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+            let readyMs = (CFAbsoluteTimeGetCurrent() - bootStart) * 1000.0
+            try? await Task.sleep(nanoseconds: 450_000_000)
+
+            guard let mainWindow = locateMainWindow() else {
+                writeReport("NO_MAIN_WINDOW", to: outputDir.appendingPathComponent("layout_report.txt"))
+                store.shutdown()
+                NSApp.terminate(nil)
+                return
+            }
+
+            mainWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            try? await Task.sleep(nanoseconds: 350_000_000)
+
+            writeReport(buildLayoutReport(for: mainWindow), to: outputDir.appendingPathComponent("layout_report.txt"))
+
+            var perfLines: [String] = [
+                String(format: "startup_connected_plus_projects_ms = %.1f", readyMs),
+                String(format: "store_initial_data_load_ms = %.1f", store.lastInitialLoadMs ?? -1),
+                "projects_count = \(store.projects.count)",
+                "playlists_count = \(store.playlistBatches.count)",
+                "derived_sections_count = \(store.derivedGroupedSections.count)"
+            ]
+
+            // Micro-benchmark: O(log N) binary search vs O(N) linear filter on 1,000 segments × 5,000 ticks
+            let benchSegments = (0..<1000).map { i in
+                SubtitleSegment(
+                    id: "b-\(i)",
+                    projectId: "bench",
+                    index: i + 1,
+                    start: Double(i) * 2.5,
+                    end: Double(i) * 2.5 + 2.1,
+                    rawText: "Line \(i)",
+                    cleanText: "Line \(i)",
+                    translatedText: "行 \(i)"
+                )
+            }
+            let tLinearStart = CFAbsoluteTimeGetCurrent()
+            var linearSum = 0
+            for k in 0..<5000 {
+                let t = Double((k * 17) % 2499) + 0.5
+                if let match = benchSegments.filter({ t >= $0.start && t <= $0.end }).last {
+                    linearSum += match.index
+                }
+            }
+            let linearMs = (CFAbsoluteTimeGetCurrent() - tLinearStart) * 1000.0
+
+            let tBinStart = CFAbsoluteTimeGetCurrent()
+            var binSum = 0
+            for k in 0..<5000 {
+                let t = Double((k * 17) % 2499) + 0.5
+                var lo = 0
+                var hi = benchSegments.count - 1
+                var cand = -1
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    if benchSegments[mid].start <= t {
+                        cand = mid
+                        lo = mid + 1
+                    } else {
+                        hi = mid - 1
+                    }
+                }
+                if cand >= 0 && t <= benchSegments[cand].end {
+                    binSum += benchSegments[cand].index
+                }
+            }
+            let binMs = (CFAbsoluteTimeGetCurrent() - tBinStart) * 1000.0
+            let speedup = binMs > 0 ? (linearMs / binMs) : 0
+            perfLines.append(String(format: "linear_scan_5k_x_1k_ms = %.2f (checksum=%d)", linearMs, linearSum))
+            perfLines.append(String(format: "binary_search_5k_x_1k_ms = %.2f (checksum=%d)", binMs, binSum))
+            perfLines.append(String(format: "segment_lookup_speedup_x = %.1fx", speedup))
+
+            let chosen = store.projects.first(where: { $0.videoAvailable && $0.segmentsCount > 0 })
+                ?? store.projects.first(where: { $0.segmentsCount > 0 })
+                ?? store.projects.first
+
+            if let proj = chosen {
+                store.closeActiveProject()
+                try? await Task.sleep(nanoseconds: 450_000_000)
+
+                // Cold open
+                let tColdOpen = CFAbsoluteTimeGetCurrent()
+                store.openProject(proj)
+                for _ in 0..<60 where store.segments.isEmpty && proj.segmentsCount > 0 {
+                    try? await Task.sleep(nanoseconds: 15_000_000)
+                }
+                let coldMs = (CFAbsoluteTimeGetCurrent() - tColdOpen) * 1000.0
+                perfLines.append(String(format: "cold_open_project_segments_ms = %.2f (segs=%d)", coldMs, store.segments.count))
+
+                store.closeActiveProject()
+                try? await Task.sleep(nanoseconds: 450_000_000)
+
+                // Warm cached open (0ms segments!)
+                let tWarmOpen = CFAbsoluteTimeGetCurrent()
+                store.openProject(proj)
+                let warmCount = store.segments.count
+                let warmMs = (CFAbsoluteTimeGetCurrent() - tWarmOpen) * 1000.0
+                perfLines.append(String(format: "warm_open_project_instant_ms = %.3f (segs=%d)", warmMs, warmCount))
+
+                store.studioMode = .subtitles
+                store.isTheaterMode = false
+                store.isPlayerFullscreen = false
+                store.inspectorVisible = false
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                store.jumpToSegment(index: min(2, max(store.segments.count, 1)))
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("01_studio_edit.png"))
+
+                // Transition Edit -> Export: rapid mid-flight frames to verify ZERO black matte slab!
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+                    store.studioMode = .export
+                }
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("02_midflight_edit_to_export_70ms.png"))
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("03_midflight_edit_to_export_140ms.png"))
+                try? await Task.sleep(nanoseconds: 360_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("04_studio_export_settled.png"))
+
+                // Style -> Export mid-flight
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+                    store.studioMode = .style
+                }
+                try? await Task.sleep(nanoseconds: 480_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("05_studio_style.png"))
+
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+                    store.studioMode = .export
+                }
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("06_midflight_style_to_export_80ms.png"))
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("07_midflight_style_to_export_160ms.png"))
+
+                // Theater Mode
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+                    store.isTheaterMode = true
+                }
+                try? await Task.sleep(nanoseconds: 480_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("08_theater_full_window.png"))
+            }
+
+            writeReport(perfLines.joined(separator: "\n") + "\n", to: outputDir.appendingPathComponent("perf_metrics.txt"))
+            store.closeActiveProject()
+            store.shutdown()
+            NSApp.terminate(nil)
+        }
+    }
+
+    private static func locateMainWindow() -> NSWindow? {
+        NSApp.windows.first(where: {
+            $0.isVisible
+                && !$0.className.contains("Popover")
+                && $0.identifier?.rawValue != "subtitle-factory-settings-window"
+                && $0.title != "设置"
+        })
+            ?? NSApp.keyWindow
+            ?? NSApp.windows.first
+    }
+
+    private static func locateSettingsWindow(excluding mainWindow: NSWindow) -> NSWindow? {
+        NSApp.windows.first(where: {
+            $0 !== mainWindow
+                && ($0.identifier?.rawValue == "subtitle-factory-settings-window" || $0.title == "设置")
+        })
+    }
+
+    private static func captureWindow(_ window: NSWindow, to fileURL: URL) {
+        window.displayIfNeeded()
+        guard let targetView = window.contentView?.superview ?? window.contentView else { return }
+        let bounds = targetView.bounds
+        guard bounds.width > 0, bounds.height > 0,
+              let rep = targetView.bitmapImageRepForCachingDisplay(in: bounds) else {
+            return
+        }
+        targetView.cacheDisplay(in: bounds, to: rep)
+        guard let pngData = rep.representation(using: .png, properties: [:]) else { return }
+        try? pngData.write(to: fileURL)
+    }
+
+    private static func buildLayoutReport(for window: NSWindow) -> String {
+        var lines: [String] = []
+        lines.append("window.frame = \(NSStringFromRect(window.frame))")
+        lines.append("window.contentLayoutRect = \(NSStringFromRect(window.contentLayoutRect))")
+        lines.append("window.titlebarSeparatorStyle = \(window.titlebarSeparatorStyle.rawValue)")
+        for (name, btnType) in [
+            ("close", NSWindow.ButtonType.closeButton),
+            ("miniaturize", NSWindow.ButtonType.miniaturizeButton),
+            ("zoom", NSWindow.ButtonType.zoomButton)
+        ] {
+            if let btn = window.standardWindowButton(btnType) {
+                let winRect = btn.convert(btn.bounds, to: nil)
+                lines.append("button[\(name)] winRect = \(NSStringFromRect(winRect))")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func writeReport(_ content: String, to fileURL: URL) {
+        try? content.write(to: fileURL, atomically: true, encoding: .utf8)
+    }
+}

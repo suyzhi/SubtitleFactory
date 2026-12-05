@@ -50,6 +50,8 @@ data/
 models/
 !backend/app/models/
 !backend/app/models/*.py
+!macos/Sources/SubtitleFactoryMac/Models/
+!macos/Sources/SubtitleFactoryMac/Models/*.swift
 *.db
 *.db-shm
 *.db-wal
