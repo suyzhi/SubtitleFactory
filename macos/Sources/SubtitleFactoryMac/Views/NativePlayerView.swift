@@ -22,8 +22,11 @@ final class PlayerLayerNSView: NSView {
     private var canonicalVideoSize = CGSize(width: 1280, height: 720)
     private var topRadius: CGFloat = 18
     private var bottomRadius: CGFloat = 0
+    private weak var observedPlayer: AVPlayer?
     private weak var observedItem: AVPlayerItem?
+    private var currentItemObserver: NSKeyValueObservation?
     private var presentationSizeObserver: NSKeyValueObservation?
+    private var readyForDisplayObserver: NSKeyValueObservation?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -43,6 +46,15 @@ final class PlayerLayerNSView: NSView {
         playerLayer.actions = Self.disabledActions
         playerLayer.bounds = CGRect(origin: .zero, size: canonicalVideoSize)
         stageLayer.addSublayer(playerLayer)
+
+        readyForDisplayObserver = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+            guard layer.isReadyForDisplay else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.syncPresentationSizeObserver(for: self.playerLayer.player?.currentItem)
+                self.applyLayerTransformAndCorners()
+            }
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -50,19 +62,36 @@ final class PlayerLayerNSView: NSView {
     }
 
     deinit {
+        currentItemObserver?.invalidate()
         presentationSizeObserver?.invalidate()
+        readyForDisplayObserver?.invalidate()
     }
 
     func update(player: AVPlayer, topCornerRadius: CGFloat, bottomCornerRadius: CGFloat) {
         if playerLayer.player !== player {
             playerLayer.player = player
         }
+        syncPlayerObserver(for: player)
         syncPresentationSizeObserver(for: player.currentItem)
         let cornersChanged = abs(topRadius - topCornerRadius) > 0.1 || abs(bottomRadius - bottomCornerRadius) > 0.1
         topRadius = topCornerRadius
         bottomRadius = bottomCornerRadius
         if cornersChanged {
             applyLayerTransformAndCorners()
+        }
+    }
+
+    private func syncPlayerObserver(for player: AVPlayer) {
+        guard observedPlayer !== player else { return }
+        currentItemObserver?.invalidate()
+        currentItemObserver = nil
+        observedPlayer = player
+        currentItemObserver = player.observe(\.currentItem, options: [.initial, .new]) { [weak self] player, _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.observedPlayer === player else { return }
+                self.syncPresentationSizeObserver(for: player.currentItem)
+                self.applyLayerTransformAndCorners()
+            }
         }
     }
 
@@ -188,6 +217,13 @@ final class PlayerTimeModel: ObservableObject {
     @Published var duration: Double = 0
 }
 
+enum VideoCompatibilityState: Equatable {
+    case idle
+    case checking
+    case playable
+    case incompatible(String)
+}
+
 @MainActor
 final class PlayerController: ObservableObject {
     let player = AVPlayer()
@@ -197,6 +233,9 @@ final class PlayerController: ObservableObject {
     @Published var isMuted = false
     @Published var hudFeedback: PlayerHUDFeedback?
     @Published private(set) var activeSegmentIndex: Int?
+    @Published private(set) var compatibilityState: VideoCompatibilityState = .idle
+
+    var onIncompatibleVideoDetected: ((URL) -> Void)?
 
     var currentTime: Double { timeModel.currentTime }
     var duration: Double { timeModel.duration }
@@ -207,6 +246,8 @@ final class PlayerController: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var isScrubbing = false
     private var hudTask: Task<Void, Never>?
+    private var compatibilityTask: Task<Void, Never>?
+    private var itemStatusObserver: NSKeyValueObservation?
 
     init() {
         let interval = CMTime(seconds: 0.05, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
@@ -248,6 +289,8 @@ final class PlayerController: ObservableObject {
     }
 
     deinit {
+        compatibilityTask?.cancel()
+        itemStatusObserver?.invalidate()
         if let observer = timeObserver {
             player.removeTimeObserver(observer)
         }
@@ -300,17 +343,70 @@ final class PlayerController: ObservableObject {
 
     func load(url: URL?) {
         guard loadedURL != url else { return }
+        compatibilityTask?.cancel()
+        compatibilityTask = nil
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = nil
+
         loadedURL = url
         timeModel.currentTime = 0
         timeModel.duration = 0
         isPlaying = false
         activeSegmentIndex = resolveActiveSegmentIndex(at: 0.015)
         guard let url else {
+            compatibilityState = .idle
             player.replaceCurrentItem(with: nil)
             return
         }
+        compatibilityState = .checking
         let item = AVPlayerItem(url: url)
+        itemStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            let msg = item.error?.localizedDescription ?? "播放器无法打开该视频格式"
+            Task { @MainActor [weak self] in
+                guard let self, self.loadedURL == url else { return }
+                self.compatibilityState = .incompatible(msg)
+                self.onIncompatibleVideoDetected?(url)
+            }
+        }
         player.replaceCurrentItem(with: item)
+
+        compatibilityTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let asset = AVURLAsset(url: url)
+            do {
+                let isPlayable = try await asset.load(.isPlayable)
+                let tracks = try await asset.load(.tracks)
+                if Task.isCancelled { return }
+                let videoTracks = tracks.filter { $0.mediaType == .video }
+                var hasUndecodableVideo = false
+                for track in videoTracks {
+                    let decodable = try await track.load(.isDecodable)
+                    if Task.isCancelled { return }
+                    if !decodable {
+                        hasUndecodableVideo = true
+                        break
+                    }
+                }
+                let incompatibleDetected = hasUndecodableVideo || (!tracks.isEmpty && !isPlayable)
+                await MainActor.run { [weak self] in
+                    guard let self, self.loadedURL == url else { return }
+                    if incompatibleDetected {
+                        self.compatibilityState = .incompatible("当前视频编码（如 VP9 / WebM）不支持 macOS 原生硬件直解")
+                        self.onIncompatibleVideoDetected?(url)
+                    } else if case .checking = self.compatibilityState {
+                        self.compatibilityState = .playable
+                    }
+                }
+            } catch {
+                if Task.isCancelled { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.loadedURL == url else { return }
+                    if case .checking = self.compatibilityState {
+                        self.compatibilityState = .playable
+                    }
+                }
+            }
+        }
     }
 
     func togglePlayPause() {
@@ -394,6 +490,13 @@ struct NativePlayerView: View {
     let videoHeight: CGFloat
     let chromeHeight: CGFloat
     let hideVideoCanvas: Bool
+    var activeMediaTask: TaskStatus? = nil
+    var latestFailedMediaTask: TaskStatus? = nil
+    var fallbackCoverImage: NSImage? = nil
+    var onRetryMediaTask: (() -> Void)? = nil
+    var onRepairIncompatibleVideo: (() -> Void)? = nil
+    var onPauseResumeMediaTask: ((TaskStatus) -> Void)? = nil
+    var onCancelMediaTask: ((TaskStatus) -> Void)? = nil
     let onToggleTheater: () -> Void
     let onToggleFullscreen: () -> Void
 
@@ -520,23 +623,11 @@ struct NativePlayerView: View {
                         wakeImmersiveControls()
                     }
                 }
-            } else {
-                ZStack {
-                    Color(red: 0.07, green: 0.08, blue: 0.10)
-                    VStack(spacing: isCompactPreview ? 6 : 10) {
-                        Image(systemName: "film.stack")
-                            .font(.system(size: isCompactPreview ? 22 : 36, weight: .light))
-                            .foregroundStyle(.white.opacity(0.45))
-                        if !isCompactPreview {
-                            Text("当前项目尚未加载本地视频")
-                                .font(.headline)
-                                .foregroundStyle(.white.opacity(0.78))
-                            Text("可打开右上角「任务与工具」检查媒体状态")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.5))
-                        }
-                    }
+                .overlay {
+                    incompatibleVideoOverlay
                 }
+            } else {
+                emptyMediaStageView
                 .clipShape(
                     UnevenRoundedRectangle(
                         topLeadingRadius: stageTopCornerRadius,
@@ -668,6 +759,271 @@ struct NativePlayerView: View {
                 wakeImmersiveControls()
             case .ended:
                 scheduleControlsHide()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var incompatibleVideoOverlay: some View {
+        let isTranscoding = activeMediaTask?.type == "transcode_video"
+        if isTranscoding, let task = activeMediaTask {
+            ZStack {
+                Color.black.opacity(0.56)
+                if isCompactPreview {
+                    VStack(spacing: 6) {
+                        if task.isPaused {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.orange)
+                        } else {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        }
+                        Text("\(task.isPaused ? "已暂停" : "转码") \(Int(task.progress.rounded()))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white)
+                    }
+                } else {
+                    VStack(spacing: 12) {
+                        HStack(spacing: 8) {
+                            Text(task.isPaused ? "硬件转码已暂停" : "正在使用 Apple 硬件加速转换为可播放格式")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Text("\(Int(task.progress.rounded()))%")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
+                        }
+                        ProgressView(value: min(max(task.progress, 0), 100), total: 100)
+                            .progressViewStyle(.linear)
+                            .tint(task.isPaused ? .orange : ThemePalette.accent)
+                            .frame(width: 260)
+                        if !task.message.isEmpty {
+                            Text(task.message)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.78))
+                                .lineLimit(1)
+                        }
+                        HStack(spacing: 10) {
+                            if let onPauseResumeMediaTask {
+                                Button {
+                                    onPauseResumeMediaTask(task)
+                                } label: {
+                                    Label(task.isPaused ? "继续转码" : "暂停转码", systemImage: task.isPaused ? "play.fill" : "pause.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .buttonStyle(.glass)
+                                .tint(task.isPaused ? ThemePalette.accent : nil)
+                                .controlSize(.small)
+                            }
+                            if let onCancelMediaTask {
+                                Button(role: .destructive) {
+                                    onCancelMediaTask(task)
+                                } label: {
+                                    Label("终止转码", systemImage: "stop.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.small)
+                            }
+                        }
+                        .environment(\.colorScheme, .dark)
+                        .padding(.top, 2)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(.white.opacity(0.18), lineWidth: 0.9)
+                    )
+                }
+            }
+        } else if case .incompatible(let reason) = controller.compatibilityState {
+            ZStack {
+                Color.black.opacity(0.52)
+                if isCompactPreview {
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.9))
+                } else {
+                    VStack(spacing: 11) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.orange)
+                        Text("该视频编码暂不支持原生画面预览")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.78))
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 320)
+                        if let onRepairIncompatibleVideo {
+                            Button("立即转换兼容格式", action: onRepairIncompatibleVideo)
+                                .buttonStyle(.glassProminent)
+                                .tint(ThemePalette.accent)
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 18)
+                    .background(.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.8)
+                    )
+                }
+            }
+        }
+    }
+
+    private var emptyMediaStageView: some View {
+        ZStack {
+            Color(red: 0.07, green: 0.08, blue: 0.10)
+                .overlay {
+                    if let cover = fallbackCoverImage {
+                        Image(nsImage: cover)
+                            .resizable()
+                            .scaledToFill()
+                            .blur(radius: 18)
+                            .opacity(0.32)
+                    }
+                }
+                .clipped()
+            Color.black.opacity(fallbackCoverImage == nil ? 0 : 0.45)
+
+            if let task = activeMediaTask {
+                if isCompactPreview {
+                    VStack(spacing: 5) {
+                        if task.isPaused {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.orange)
+                        } else {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        }
+                        Text("\(Int(task.progress.rounded()))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white)
+                    }
+                } else {
+                    VStack(spacing: 12) {
+                        if task.isPaused {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.system(size: 26))
+                                .foregroundStyle(.orange)
+                        } else {
+                            ProgressView()
+                                .controlSize(.regular)
+                                .tint(.white)
+                        }
+                        HStack(spacing: 8) {
+                            Text(task.typeTitle)
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                            Text("\(Int(task.progress.rounded()))%")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
+                        }
+                        ProgressView(value: min(max(task.progress, 0), 100), total: 100)
+                            .progressViewStyle(.linear)
+                            .tint(task.isPaused ? .orange : ThemePalette.accent)
+                            .frame(width: 260)
+                        Text(task.message.isEmpty ? "正在处理媒体资源…" : task.message)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.82))
+                            .lineLimit(1)
+                        HStack(spacing: 10) {
+                            if let onPauseResumeMediaTask {
+                                Button {
+                                    onPauseResumeMediaTask(task)
+                                } label: {
+                                    Label(task.isPaused ? "继续" : "暂停", systemImage: task.isPaused ? "play.fill" : "pause.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .buttonStyle(.glass)
+                                .tint(task.isPaused ? ThemePalette.accent : nil)
+                                .controlSize(.small)
+                            }
+                            if let onCancelMediaTask {
+                                Button(role: .destructive) {
+                                    onCancelMediaTask(task)
+                                } label: {
+                                    Label("终止", systemImage: "stop.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.small)
+                            }
+                        }
+                        .environment(\.colorScheme, .dark)
+                        .padding(.top, 2)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .background(.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.9)
+                    )
+                }
+            } else if let failed = latestFailedMediaTask {
+                if isCompactPreview {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.orange)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.orange)
+                        Text(failed.error ?? (failed.message.isEmpty ? "媒体加载失败" : failed.message))
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 360)
+                        if let suggestion = failed.suggestion, !suggestion.isEmpty {
+                            Text(suggestion)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.75))
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 360)
+                        }
+                        if let onRetryMediaTask {
+                            Button("重试下载", action: onRetryMediaTask)
+                                .buttonStyle(.glassProminent)
+                                .tint(ThemePalette.accent)
+                                .controlSize(.small)
+                                .padding(.top, 2)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .background(.black.opacity(0.60), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(.white.opacity(0.14), lineWidth: 0.8)
+                    )
+                }
+            } else {
+                VStack(spacing: isCompactPreview ? 6 : 10) {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: isCompactPreview ? 22 : 36, weight: .light))
+                        .foregroundStyle(.white.opacity(0.45))
+                    if !isCompactPreview {
+                        Text("当前项目尚未加载本地视频")
+                            .font(.headline)
+                            .foregroundStyle(.white.opacity(0.84))
+                        Text("点击上方「生成字幕」将自动下载并识别，或检查「任务与工具」")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                }
             }
         }
     }

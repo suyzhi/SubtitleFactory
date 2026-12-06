@@ -15,6 +15,18 @@ from ..utils.config import DB_PATH
 from .migrations import run_migrations
 
 _INIT_DB_LOCK = threading.RLock()
+_INITIALIZED_DB_SIGNATURE: tuple[str, int, int] | None = None
+
+
+def _current_db_signature() -> tuple[str, int, int] | None:
+    try:
+        resolved = Path(DB_PATH).resolve()
+        st = resolved.stat()
+        if st.st_size <= 0:
+            return None
+        return (str(resolved), int(st.st_dev), int(st.st_ino))
+    except OSError:
+        return None
 
 
 def get_db(timeout: float = 30) -> sqlite3.Connection:
@@ -27,17 +39,26 @@ def get_db(timeout: float = 30) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout={max(0, int(timeout * 1000))}")
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 def init_db():
     """初始化数据库表结构（含迁移）"""
+    global _INITIALIZED_DB_SIGNATURE
+    sig = _current_db_signature()
+    if sig is not None and sig == _INITIALIZED_DB_SIGNATURE:
+        return
     # Several project-library requests can arrive together during startup.
     # Serialize schema setup inside one backend process so two worker threads
     # cannot both observe a half-migrated database and apply the same seed row.
     with _INIT_DB_LOCK:
+        sig = _current_db_signature()
+        if sig is not None and sig == _INITIALIZED_DB_SIGNATURE:
+            return
         _init_db_unlocked()
+        _INITIALIZED_DB_SIGNATURE = _current_db_signature()
 
 
 def _init_db_unlocked():
@@ -135,6 +156,10 @@ def _init_db_unlocked():
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_tasks_project_updated
+            ON tasks(project_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_tasks_status_updated
+            ON tasks(status, updated_at DESC);
 
         CREATE TABLE IF NOT EXISTS ai_settings (
             id INTEGER PRIMARY KEY CHECK (id = 1),

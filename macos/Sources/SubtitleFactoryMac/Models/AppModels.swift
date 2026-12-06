@@ -168,6 +168,34 @@ struct SubtitleSegment: Identifiable, Codable, Hashable {
     )
 }
 
+struct TaskLatestSegmentPreview: Codable, Hashable {
+    let index: Int?
+    let start: Double?
+    let end: Double?
+    let text: String?
+}
+
+struct TaskPipelineStage: Codable, Hashable, Identifiable {
+    let key: String
+    let label: String
+    let status: String
+
+    var id: String { key }
+}
+
+struct TaskDetailsInfo: Codable, Hashable {
+    let generatedSegments: Int?
+    let currentTime: Double?
+    let audioDuration: Double?
+    let latestSegment: TaskLatestSegmentPreview?
+    let outputPath: String?
+    let candidateReady: Bool?
+    let modelId: String?
+    let resolvedModel: String?
+    let stages: [String: String]?
+    let pipelineStages: [TaskPipelineStage]?
+}
+
 struct TaskStatus: Identifiable, Codable, Hashable {
     let id: String
     let projectId: String
@@ -178,13 +206,16 @@ struct TaskStatus: Identifiable, Codable, Hashable {
     var progress: Double
     var message: String
     var error: String?
+    var errorCode: String?
+    var recoverable: Bool
     var suggestion: String?
+    var details: TaskDetailsInfo?
     var createdAt: String
     var updatedAt: String
 
     enum CodingKeys: String, CodingKey {
         case id, projectId, type, status, step, stepName
-        case progress, message, error, suggestion, createdAt, updatedAt
+        case progress, message, error, errorCode, recoverable, suggestion, details, createdAt, updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -204,7 +235,16 @@ struct TaskStatus: Identifiable, Codable, Hashable {
         }
         message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
         error = try c.decodeIfPresent(String.self, forKey: .error)
+        errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
+        if let b = try? c.decode(Bool.self, forKey: .recoverable) {
+            recoverable = b
+        } else if let i = try? c.decode(Int.self, forKey: .recoverable) {
+            recoverable = i != 0
+        } else {
+            recoverable = false
+        }
         suggestion = try c.decodeIfPresent(String.self, forKey: .suggestion)
+        details = try? c.decodeIfPresent(TaskDetailsInfo.self, forKey: .details)
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
     }
@@ -213,17 +253,54 @@ struct TaskStatus: Identifiable, Codable, Hashable {
         status == "pending" || status == "running" || status == "paused"
     }
 
+    var isPaused: Bool {
+        status == "paused"
+    }
+
+    var isRunningOrPending: Bool {
+        status == "running" || status == "pending"
+    }
+
+    var isFailed: Bool {
+        status == "failed" || status == "partial"
+    }
+
+    var displayPipelineStages: [TaskPipelineStage] {
+        if let list = details?.pipelineStages, !list.isEmpty {
+            return list
+        }
+        guard let stageDict = details?.stages, !stageDict.isEmpty else {
+            return []
+        }
+        let ordered: [(String, String)] = [
+            ("download", "下载素材"),
+            ("download_video", "下载视频"),
+            ("extract_audio", "提取音频"),
+            ("transcribe", "语音转写"),
+            ("clean", "AI 整理"),
+            ("translate", "AI 翻译"),
+            ("render_video", "压制合成")
+        ]
+        return ordered.compactMap { key, label in
+            guard let st = stageDict[key] else { return nil }
+            return TaskPipelineStage(key: key, label: label, status: st)
+        }
+    }
+
     var typeTitle: String {
         switch type {
         case "download": "下载素材"
         case "prepare_audio": "准备网页音频"
         case "extract_audio": "提取音频"
         case "transcribe": "语音转写"
-        case "workflow": "自动字幕工作流"
+        case "workflow": "自动字幕流程"
         case "clean": "AI 整理"
         case "translate": "AI 翻译"
         case "render": "导出成片"
         case "prepare_model": "准备转写模型"
+        case "transcode_video": "转换兼容视频"
+        case "materialize_video": "缓存本地视频"
+        case "switch_media_mode": "切换本地视频"
         default: type
         }
     }
@@ -315,6 +392,8 @@ struct SegmentsListResponse: Codable {
 
 struct TasksListResponse: Codable {
     let tasks: [TaskStatus]
+    let version: Int?
+    let unchanged: Bool?
 }
 
 struct TaskTriggerResponse: Codable {
@@ -325,6 +404,34 @@ struct TaskTriggerResponse: Codable {
 struct ExportResponse: Codable {
     let path: String?
     let taskId: String?
+    let message: String?
+}
+
+struct TranscriptionCandidateRun: Identifiable, Codable, Hashable {
+    let id: String
+    let model: String
+    let language: String
+    let status: String
+    let segmentsCount: Int
+    let startedAt: String
+    let finishedAt: String?
+}
+
+struct TranscriptionCandidatesResponse: Codable {
+    let candidates: [TranscriptionCandidateRun]
+}
+
+struct EnsurePlayableVideoResponse: Codable {
+    let taskId: String?
+    let alreadyPlayable: Bool?
+    let videoPath: String?
+    let message: String?
+}
+
+struct ModelPrepareResponse: Codable {
+    let taskId: String
+    let modelId: String?
+    let runtime: String?
     let message: String?
 }
 
@@ -798,8 +905,19 @@ struct LanguageOption: Identifiable, Hashable {
         .init(code: "en", label: "英语"),
         .init(code: "ja", label: "日语"),
         .init(code: "ko", label: "韩语"),
-        .init(code: "none", label: "不翻译")
+        .init(code: "fr", label: "法语"),
+        .init(code: "de", label: "德语"),
+        .init(code: "es", label: "西班牙语")
     ]
+
+    static func normalizedTargetCode(_ raw: String?, fallback: String = "zh") -> String {
+        let cleaned = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "none" {
+            let cleanFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (cleanFallback.isEmpty || cleanFallback == "none") ? "zh" : cleanFallback
+        }
+        return cleaned
+    }
 
     static func label(for code: String) -> String {
         switch code {

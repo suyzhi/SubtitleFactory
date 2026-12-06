@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import socket
+from collections.abc import Sequence
 from urllib.error import HTTPError, URLError
 
 from ..download_errors import DownloadServiceError
@@ -36,6 +37,18 @@ _COOKIE_ACCESS_MARKERS = (
     "keychain",
     "cookie database",
     "cookies database",
+)
+_JS_CHALLENGE_MARKERS = (
+    "n challenge solving failed",
+    "error solving n challenge",
+    "sig challenge solving failed",
+    "error solving sig challenge",
+    "signature solving failed",
+    "challenge solving failed",
+)
+_IMAGE_ONLY_OR_SABR_MARKERS = (
+    "only images are available",
+    "sabr-only streaming",
 )
 
 
@@ -88,8 +101,16 @@ def _classify_download_error(
     *,
     authenticated: bool = False,
     stage: str = "download",
+    warnings: Sequence[str] = (),
 ) -> DownloadServiceError:
     lowered, safe_text = _safe_error_text(exc)
+    warning_lowered = " ".join(" ".join(str(item) for item in warnings).lower().split())
+    has_js_challenge_warning = any(
+        marker in warning_lowered or marker in lowered for marker in _JS_CHALLENGE_MARKERS
+    )
+    has_image_only_or_sabr = any(
+        marker in warning_lowered or marker in lowered for marker in _IMAGE_ONLY_OR_SABR_MARKERS
+    )
     diagnostic = {
         "failure_stage": stage,
         "diagnostic_category": type(_exception_chain(exc)[-1]).__name__,
@@ -197,13 +218,18 @@ def _classify_download_error(
         )
 
     if any(marker in lowered for marker in _MEDIA_STREAM_AUTH_MARKERS):
+        media_details = (
+            {**diagnostic, "js_challenge_failed": True}
+            if has_js_challenge_warning
+            else diagnostic
+        )
         return DownloadServiceError(
             "YouTube 拒绝了媒体流访问",
             "MEDIA_ACCESS_DENIED",
             auth_retry_eligible=not authenticated,
             actions=["retry"],
             suggestion="此链接可能需要登录或额外权限；请使用可公开下载的链接，或在浏览器中获取有权使用的媒体后本地导入",
-            details=diagnostic,
+            details=media_details,
         )
 
     if any(
@@ -282,6 +308,22 @@ def _classify_download_error(
             "only images are available",
         )
     ):
+        if has_js_challenge_warning:
+            return DownloadServiceError(
+                "YouTube 播放器挑战求解失败，无法提取音视频流",
+                "JS_CHALLENGE_FAILED",
+                actions=["retry"],
+                suggestion="YouTube 播放器脚本已更新导致内置 yt-dlp / EJS 组件求解失败；请更新 App 或升级内置 yt-dlp 与 yt-dlp-ejs 后重试（切换容器或画质无法解决）",
+                details={**diagnostic, "js_challenge_failed": True},
+            )
+        if has_image_only_or_sabr:
+            return DownloadServiceError(
+                "YouTube 当前未返回可下载的音视频流（仅返回缩略图）",
+                "MEDIA_ACCESS_DENIED",
+                actions=["retry"],
+                suggestion="YouTube 可能启用了新的流媒体限制或需要更新内置 yt-dlp；请稍后重试或更新 App（切换 MKV 或画质通常无效）",
+                details={**diagnostic, "only_images_available": True},
+            )
         return DownloadServiceError(
             "所选画质或容器没有可用的原始格式",
             "FORMAT_UNAVAILABLE",

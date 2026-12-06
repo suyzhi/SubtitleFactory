@@ -94,10 +94,21 @@ def list_projects(
     db.create_function("media_exists", 1, lambda path: int(bool(path) and os.path.isfile(path)))
     total = db.execute(f"SELECT COUNT(*) FROM projects p WHERE {where}", values).fetchone()[0]
     rows = db.execute(
-        """SELECT p.*, (SELECT COUNT(*) FROM segments s WHERE s.project_id=p.id) segments_count,
-           (SELECT status FROM tasks t WHERE t.project_id=p.id ORDER BY updated_at DESC,t.rowid DESC LIMIT 1) latest_task_status,
-           (SELECT message FROM tasks t WHERE t.project_id=p.id ORDER BY updated_at DESC,t.rowid DESC LIMIT 1) latest_task_message
-           FROM projects p WHERE """
+        """SELECT p.*,
+           COALESCE(sc.cnt, 0) AS segments_count,
+           lt.status AS latest_task_status,
+           lt.message AS latest_task_message
+           FROM projects p
+           LEFT JOIN (SELECT project_id, COUNT(*) AS cnt FROM segments GROUP BY project_id) sc
+             ON sc.project_id = p.id
+           LEFT JOIN tasks lt
+             ON lt.rowid = (
+               SELECT t.rowid FROM tasks t
+               WHERE t.project_id = p.id
+               ORDER BY t.updated_at DESC, t.rowid DESC
+               LIMIT 1
+             )
+           WHERE """
         + where
         + f" ORDER BY {order},p.id ASC LIMIT ? OFFSET ?",
         [*values, page_size, (page - 1) * page_size],

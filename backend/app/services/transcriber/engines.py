@@ -183,8 +183,9 @@ def _open_faster_whisper_session(
     segments_gen, info = model.transcribe(
         audio_input,
         language=lang,
-        beam_size=5,
-        best_of=2,
+        beam_size=1,
+        best_of=1,
+        temperature=(0.0, 0.2, 0.4),
         condition_on_previous_text=False,
         vad_filter=True,
         vad_parameters=dict(min_silence_duration_ms=500),

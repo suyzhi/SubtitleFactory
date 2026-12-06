@@ -18,7 +18,12 @@ function failedTask(type: string, errorCode: string): TaskStatus {
 
 describe('task recovery routing', () => {
   it('routes download failures to download recovery without a model fallback', () => {
-    for (const code of ['MEMBERSHIP_REQUIRED', 'MEDIA_ACCESS_DENIED', 'MERGE_FAILED']) {
+    for (const code of [
+      'MEMBERSHIP_REQUIRED',
+      'MEDIA_ACCESS_DENIED',
+      'JS_CHALLENGE_FAILED',
+      'MERGE_FAILED',
+    ]) {
       const task = failedTask('download', code);
       expect(isDownloadFailure(task)).toBe(true);
       expect(isTranscriptionFailure(task)).toBe(false);

@@ -34,7 +34,12 @@ QUERY_TOKEN_SUFFIXES = ("/video", "/thumbnail", "/export/download")
 def signed_media_url(path: str, ttl_seconds: int = 21_600) -> str:
     if not REQUIRE_SESSION:
         return path
-    expires = int(time.time()) + ttl_seconds
+    now = int(time.time())
+    # Quantize long-lived URLs to 30-minute buckets so polling responses stay
+    # byte-identical instead of invalidating UI caches and thumbnails every second.
+    if ttl_seconds >= 3600:
+        now = (now // 1800) * 1800
+    expires = now + ttl_seconds
     payload = f"{path}|{expires}".encode("utf-8")
     signature = hmac.new(API_TOKEN.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     return f"{path}?{urlencode({'expires': expires, 'signature': signature})}"

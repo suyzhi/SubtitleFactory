@@ -9,7 +9,7 @@ _INSERT = """INSERT INTO transcription_segments
 
 
 class DraftWriter:
-    def __init__(self, batch_size=8, interval=0.5):
+    def __init__(self, batch_size=24, interval=0.6):
         self.batch_size = batch_size
         self.interval = interval
         self.pending = []

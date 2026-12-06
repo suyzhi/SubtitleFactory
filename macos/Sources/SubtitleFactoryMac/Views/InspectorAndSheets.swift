@@ -94,6 +94,7 @@ struct StudioInspectorView: View {
     @ViewBuilder
     private func workflowTab(_ project: Project) -> some View {
         let selectedModel = store.models.first(where: { $0.id == store.selectedModelId })
+        let hasActiveTask = store.activeProjectTasks.contains(where: \.isActive)
 
         VStack(alignment: .leading, spacing: 8) {
             Label("语音转写", systemImage: "waveform")
@@ -189,15 +190,22 @@ struct StudioInspectorView: View {
             }
             .background(insetCardBackground)
 
+            if store.enableCleanAfterTranscribe || store.enableTranslateAfterTranscribe {
+                Text("启用自动整理或翻译后，转写完成时会将字幕文本发送至所选 AI 服务处理。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+            }
+
             Button {
                 Task { await store.startTranscriptionWorkflow(for: project) }
             } label: {
-                Label("开始转写生成字幕", systemImage: "sparkles")
+                Label(hasActiveTask ? "任务进行中…" : "开始转写生成字幕", systemImage: "sparkles")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.glassProminent)
             .tint(ThemePalette.accent)
-            .disabled(store.connectionState != .connected)
+            .disabled(store.connectionState != .connected || hasActiveTask)
         }
 
         VStack(alignment: .leading, spacing: 8) {
@@ -233,7 +241,12 @@ struct StudioInspectorView: View {
                     Text("目标语言")
                         .font(.subheadline)
                     Spacer()
-                    Picker("目标语言", selection: $store.selectedTargetLanguage) {
+                    Picker("目标语言", selection: Binding(
+                        get: { LanguageOption.normalizedTargetCode(store.selectedTargetLanguage) },
+                        set: { code in
+                            Task { await store.setTargetLanguage(code, for: project) }
+                        }
+                    )) {
                         ForEach(LanguageOption.targetOptions) { opt in
                             Text(opt.label).tag(opt.code)
                         }
@@ -255,7 +268,7 @@ struct StudioInspectorView: View {
                 }
                 .buttonStyle(.glass)
                 .tint(nil)
-                .disabled(store.segments.isEmpty)
+                .disabled(store.segments.isEmpty || hasActiveTask)
 
                 Button {
                     Task { await store.runAITranslate(for: project) }
@@ -265,7 +278,7 @@ struct StudioInspectorView: View {
                 }
                 .buttonStyle(.glass)
                 .tint(nil)
-                .disabled(store.segments.isEmpty || store.selectedTargetLanguage == "none")
+                .disabled(store.segments.isEmpty || hasActiveTask)
             }
         }
 
@@ -413,9 +426,17 @@ struct StudioInspectorView: View {
             } else {
                 ForEach(displayTasks) { task in
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text(task.typeTitle)
                                 .font(.caption.weight(.semibold))
+
+                            Text(taskStatusLabel(for: task))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(taskStatusForeground(for: task))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(taskStatusBackground(for: task), in: Capsule())
+
                             Spacer()
                             Text("\(Int(task.progress))%")
                                 .font(.system(size: 11, design: .monospaced))
@@ -427,6 +448,34 @@ struct StudioInspectorView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
+                        }
+
+                        if task.status == "failed" || task.status == "partial" {
+                            if let err = task.error, !err.isEmpty, err != task.message {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let suggestion = task.suggestion, !suggestion.isEmpty {
+                                Text(suggestion)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if task.status == "failed",
+                               let retryTarget = store.projects.first(where: { $0.id == task.projectId })
+                                ?? (store.activeProject?.id == task.projectId ? store.activeProject : nil) {
+                                HStack {
+                                    Spacer()
+                                    Button("重试") {
+                                        Task { await store.retryTask(task, for: retryTarget) }
+                                    }
+                                    .buttonStyle(.glass)
+                                    .tint(nil)
+                                    .controlSize(.small)
+                                }
+                            }
                         }
 
                         if task.isActive {
@@ -464,6 +513,37 @@ struct StudioInspectorView: View {
                     .background(insetCardBackground)
                 }
             }
+        }
+    }
+
+    private func taskStatusLabel(for task: TaskStatus) -> String {
+        switch task.status {
+        case "running": return "运行中"
+        case "pending": return "等待中"
+        case "paused": return "已暂停"
+        case "success": return "已完成"
+        case "partial": return "部分完成"
+        case "failed": return "失败"
+        case "cancelled": return "已取消"
+        default: return task.status
+        }
+    }
+
+    private func taskStatusForeground(for task: TaskStatus) -> Color {
+        switch task.status {
+        case "running", "pending": return ThemePalette.accent
+        case "success": return .green
+        case "failed", "partial": return .orange
+        default: return .secondary
+        }
+    }
+
+    private func taskStatusBackground(for task: TaskStatus) -> Color {
+        switch task.status {
+        case "running", "pending": return ThemePalette.accent.opacity(0.11)
+        case "success": return Color.green.opacity(0.12)
+        case "failed", "partial": return Color.orange.opacity(0.14)
+        default: return ThemePalette.surfaceInset(for: colorScheme)
         }
     }
 }
@@ -509,6 +589,10 @@ private struct ModelCatalogRowView: View {
     let model: TranscriptionModelInfo
     let isDefault: Bool
     let subtitle: String
+    var prepareTask: TaskStatus? = nil
+    var onDownload: (() -> Void)? = nil
+    var onPauseResumeTask: ((String, Bool) -> Void)? = nil
+    var onCancelTask: ((String) -> Void)? = nil
     let onSelect: () -> Void
 
     @State private var isHovered = false
@@ -549,25 +633,69 @@ private struct ModelCatalogRowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 9) {
-                Text(model.ready ? "已就绪" : (model.downloadRequired ? "需下载" : "可用"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(model.ready ? .green : .secondary)
+                if let prep = prepareTask {
+                    HStack(spacing: 6) {
+                        ProgressView(value: min(max(prep.progress, 0), 100), total: 100)
+                            .progressViewStyle(.linear)
+                            .tint(prep.isPaused ? .orange : ThemePalette.accent)
+                            .frame(width: 56)
+                        Text(prep.isPaused ? "已暂停 \(Int(prep.progress))%" : "下载中 \(Int(prep.progress))%")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(prep.isPaused ? .orange : ThemePalette.accent)
+                        if let onPauseResumeTask {
+                            Button {
+                                onPauseResumeTask(prep.id, prep.isPaused)
+                            } label: {
+                                Image(systemName: prep.isPaused ? "play.fill" : "pause.fill")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .buttonStyle(.glass)
+                            .tint(nil)
+                            .controlSize(.mini)
+                            .help(prep.isPaused ? "继续下载" : "暂停下载")
+                        }
+                        if let onCancelTask {
+                            Button {
+                                onCancelTask(prep.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            .buttonStyle(.glass)
+                            .tint(.red)
+                            .controlSize(.mini)
+                            .help("终止模型下载")
+                        }
+                    }
                     .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-                    .background((model.ready ? Color.green : Color.gray).opacity(0.12), in: Capsule())
-
-                if isDefault {
-                    Text("当前默认")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(ThemePalette.accent)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 4.5)
-                        .background(ThemePalette.accent.opacity(0.11), in: Capsule())
+                    .padding(.vertical, 4)
+                    .background((prep.isPaused ? Color.orange : ThemePalette.accent).opacity(0.11), in: Capsule())
                 } else {
-                    Button("设为默认", action: onSelect)
-                        .buttonStyle(.glass)
-                        .tint(nil)
-                        .controlSize(.small)
+                    Text(model.ready ? "已就绪" : (model.downloadRequired ? "需下载" : "可用"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(model.ready ? .green : .secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background((model.ready ? Color.green : Color.gray).opacity(0.12), in: Capsule())
+
+                    if !model.ready && model.downloadRequired, let onDownload {
+                        Button("下载", action: onDownload)
+                            .buttonStyle(.glassProminent)
+                            .tint(ThemePalette.accent)
+                            .controlSize(.small)
+                    } else if isDefault {
+                        Text("当前默认")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(ThemePalette.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 4.5)
+                            .background(ThemePalette.accent.opacity(0.11), in: Capsule())
+                    } else {
+                        Button("设为默认", action: onSelect)
+                            .buttonStyle(.glass)
+                            .tint(nil)
+                            .controlSize(.small)
+                    }
                 }
             }
             .fixedSize()
@@ -1462,7 +1590,7 @@ struct NativeSettingsSheet: View {
         case "openrouter": return "OpenRouter"
         case "siliconflow": return "SiliconFlow"
         case "moonshot": return "Moonshot"
-        case "qwen": return "通义千问"
+        case "dashscope", "qwen": return "通义千问"
         case "gemini": return "Gemini"
         case "custom": return "自定义 API"
         default:
@@ -1640,6 +1768,22 @@ struct NativeSettingsSheet: View {
                                 model: model,
                                 isDefault: store.selectedModelId == model.id,
                                 subtitle: formattedModelSubtitle(model),
+                                prepareTask: store.activeModelPrepareTask(for: model.id),
+                                onDownload: {
+                                    Task { await store.prepareTranscriptionModel(model) }
+                                },
+                                onPauseResumeTask: { taskId, isPaused in
+                                    Task {
+                                        if isPaused {
+                                            await store.resumeTask(taskId)
+                                        } else {
+                                            await store.pauseTask(taskId)
+                                        }
+                                    }
+                                },
+                                onCancelTask: { taskId in
+                                    Task { await store.cancelTask(taskId) }
+                                },
                                 onSelect: {
                                     store.selectedModelId = model.id
                                     store.selectedRuntimeId = model.selectedRuntime ?? model.runtimes?.first(where: \.available)?.id ?? ""

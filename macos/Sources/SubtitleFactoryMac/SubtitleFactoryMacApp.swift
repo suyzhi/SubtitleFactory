@@ -1,5 +1,7 @@
 import AppKit
+import CoreMedia
 import SwiftUI
+import VideoToolbox
 
 private enum ReleaseUIMarkers {
     static let professional = "subtitle-factory-ui:professional-v2"
@@ -8,6 +10,7 @@ private enum ReleaseUIMarkers {
 
 final class NativeAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)
         UserDefaults.standard.register(defaults: [
             "SubtitleFactoryUIMarkerPrimary": ReleaseUIMarkers.professional,
             "SubtitleFactoryUIMarkerLayout": ReleaseUIMarkers.libraryWorkspace

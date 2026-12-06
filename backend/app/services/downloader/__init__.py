@@ -40,10 +40,12 @@ from .media_probe import (
     remove_managed_download_file,
 )
 from .ytdlp_runner import (
+    _INCOMPATIBLE_MP4_VIDEO_CODECS,
     _MEDIA_RETRY_CLIENTS,
     _PLAYBACK_QUERY_KEYS,
     _YOUTUBE_HOSTS,
     _download_options,
+    _ensure_mp4_avfoundation_playable,
     _execute_youtube_operation,
     _LazyYtDlp,
     _resolve_deno_path,
@@ -64,6 +66,7 @@ __all__ = [
     "_AUTH_CHALLENGE_MARKERS",
     "_COOKIE_ACCESS_MARKERS",
     "_IMAGE_EXTENSIONS",
+    "_INCOMPATIBLE_MP4_VIDEO_CODECS",
     "_LazyYtDlp",
     "_MEDIA_RETRY_CLIENTS",
     "_MEDIA_STREAM_AUTH_MARKERS",
@@ -72,6 +75,7 @@ __all__ = [
     "_classify_download_error",
     "_cleanup_task_staging",
     "_download_options",
+    "_ensure_mp4_avfoundation_playable",
     "_exception_chain",
     "_execute_youtube_operation",
     "_find_downloaded_audio",

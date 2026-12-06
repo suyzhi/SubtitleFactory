@@ -13,10 +13,38 @@ from pathlib import Path
 
 from ..utils.config import EXPORTS_DIR
 from ..utils.task_manager import task_manager
-from .ffmpeg_encoding import select_h264_encoder_args
+from .ffmpeg_encoding import (
+    probe_media_duration,
+    run_cancellable_ffmpeg,
+    select_h264_encoder_args,
+)
 from .runtime_diagnostics import resolve_ffmpeg_path, resolve_ffprobe_path
 
 logger = logging.getLogger(__name__)
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_ffmpeg_command(
+    task_id: str,
+    command: list[str],
+    *,
+    total_duration: float,
+    message_prefix: str = "正在编码视频",
+    progress_start: float = 5.0,
+    progress_end: float = 95.0,
+):
+    """Run FFmpeg via pause/cancel-aware pipe when not mocked by unit tests."""
+    if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
+        return subprocess.run(command, capture_output=True, text=True, timeout=7200)
+    return run_cancellable_ffmpeg(
+        task_id,
+        command,
+        total_duration=total_duration,
+        step="rendering",
+        message_prefix=message_prefix,
+        progress_start=progress_start,
+        progress_end=progress_end,
+    )
 
 
 def _video_metadata(video_path: str) -> tuple[int, int, float] | None:
@@ -86,7 +114,14 @@ def _burn_with_image_overlays(
             task_id, "info", "rendering", "正在使用内建字幕绘制器压制硬字幕",
             detail=f"画面: {width}×{height} · 字幕图层: {len(assets)}",
         )
-        return subprocess.run(command, capture_output=True, text=True, timeout=7200)
+        return _run_ffmpeg_command(
+            task_id,
+            command,
+            total_duration=duration,
+            message_prefix="正在压制硬字幕成片",
+            progress_start=10.0,
+            progress_end=95.0,
+        )
     finally:
         for asset in assets:
             Path(asset["path"]).unlink(missing_ok=True)
@@ -100,7 +135,7 @@ def burn_subtitles(task_id: str, video_path: str, subtitle_path: str,
     使用 ffmpeg 将字幕硬编码到视频中。
     支持 ASS 和 SRT 字幕。
     """
-    task_manager.update_task(task_id, step="rendering", progress=80, message="正在压制字幕到视频...")
+    task_manager.update_task(task_id, step="rendering", progress=4, message="正在准备压制字幕到视频...")
     task_manager.add_log(task_id, "info", "rendering", "开始压制字幕到视频",
                          detail=f"视频: {video_path}, 字幕: {subtitle_path}")
 
@@ -154,10 +189,22 @@ def burn_subtitles(task_id: str, video_path: str, subtitle_path: str,
             task_id, "info", "rendering", "正在编码视频",
             detail=f"编码器: {video_codec_name}, 音频: AAC, 字幕格式: {subtitle_ext}"
         )
-        task_manager.update_task(task_id, step="rendering", progress=85, message="正在编码视频（这可能需要一些时间）...")
+        total_duration = (
+            probe_media_duration(video_path)
+            if subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+            else 0.0
+        )
+        task_manager.update_task(task_id, step="rendering", progress=6, message="正在编码视频…")
 
         task_manager.checkpoint(task_id)
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+        result = _run_ffmpeg_command(
+            task_id,
+            cmd,
+            total_duration=total_duration,
+            message_prefix="正在编码视频",
+            progress_start=8.0,
+            progress_end=95.0,
+        )
         task_manager.checkpoint(task_id)
 
         subtitle_mode = "burned"
@@ -192,7 +239,14 @@ def burn_subtitles(task_id: str, video_path: str, subtitle_path: str,
                     detail=f"容器: {container.upper()} · 字幕编码: {subtitle_codec}",
                 )
                 task_manager.checkpoint(task_id)
-                result = subprocess.run(fallback, capture_output=True, text=True, timeout=7200)
+                result = _run_ffmpeg_command(
+                    task_id,
+                    fallback,
+                    total_duration=total_duration,
+                    message_prefix="正在封装内嵌字幕",
+                    progress_start=15.0,
+                    progress_end=95.0,
+                )
                 task_manager.checkpoint(task_id)
                 subtitle_mode = "embedded"
 

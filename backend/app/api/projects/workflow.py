@@ -6,7 +6,7 @@ import os
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Form, HTTPException
+from fastapi import APIRouter, Form, HTTPException, Request
 
 from ...models.schemas import TranscriptionRetryRequest, WorkflowRequest
 from ...services.app_settings import save_app_settings
@@ -116,20 +116,29 @@ def _do_prepared_transcription(
     model: str,
     runtime: str | None = None,
 ):
+    tm = get_task_manager()
     # Standalone retries obey the same source/track/range cache contract as workflows.
     db = get_db()
-    row = db.execute("SELECT video_path FROM projects WHERE id=?", (project_id,)).fetchone()
+    row = db.execute("SELECT video_path, audio_path FROM projects WHERE id=?", (project_id,)).fetchone()
     db.close()
-    if row and row["video_path"] and os.path.isfile(row["video_path"]):
-        facade_attr("_do_extract_audio", _do_extract_audio)(task_id, project_id, row["video_path"])
+    has_video = bool(row and row["video_path"] and os.path.isfile(row["video_path"]))
+    if has_video:
+        with tm.progress_scope(task_id, 0, 12):
+            facade_attr("_do_extract_audio", _do_extract_audio)(
+                task_id, project_id, row["video_path"], progress_start=0, progress_end=100
+            )
         db = get_db()
-        audio_path = db.execute(
+        refreshed = db.execute(
             "SELECT audio_path FROM projects WHERE id=?", (project_id,)
-        ).fetchone()["audio_path"]
+        ).fetchone()
         db.close()
-    facade_attr("_do_transcribe", _do_transcribe)(
-        task_id, project_id, audio_path, language, model, runtime
-    )
+        if refreshed and refreshed["audio_path"]:
+            audio_path = refreshed["audio_path"]
+    transcribe_start = 12 if has_video else 0
+    with tm.progress_scope(task_id, transcribe_start, 100):
+        facade_attr("_do_transcribe", _do_transcribe)(
+            task_id, project_id, audio_path, language, model, runtime
+        )
 
 
 def _do_transcribe(
@@ -239,6 +248,55 @@ def start_workflow(project_id: str, request: WorkflowRequest):
     return {"task_id": task_id, "message": "自动字幕工作流已创建", "model": model}
 
 
+_WORKFLOW_STAGE_LABELS = {
+    "download": "下载素材",
+    "extract_audio": "提取音频",
+    "transcribe": "语音转写",
+    "clean": "AI 整理",
+    "translate": "AI 翻译",
+}
+_WORKFLOW_STAGE_WEIGHTS = {
+    "download": 36.0,
+    "extract_audio": 10.0,
+    "transcribe": 54.0,
+    "clean": 16.0,
+    "translate": 16.0,
+}
+
+
+def _workflow_stage_ranges(
+    *, needs_download: bool, enable_clean: bool, enable_translate: bool
+) -> tuple[list[str], dict[str, tuple[float, float]]]:
+    order: list[str] = []
+    if needs_download:
+        order.append("download")
+    order.extend(["extract_audio", "transcribe"])
+    if enable_clean:
+        order.append("clean")
+    if enable_translate:
+        order.append("translate")
+    total_weight = sum(_WORKFLOW_STAGE_WEIGHTS[key] for key in order) or 1.0
+    cursor = 0.0
+    ranges: dict[str, tuple[float, float]] = {}
+    for index, key in enumerate(order):
+        span = 100.0 - cursor if index == len(order) - 1 else (_WORKFLOW_STAGE_WEIGHTS[key] / total_weight) * 100.0
+        end = min(100.0, cursor + span)
+        ranges[key] = (round(cursor, 3), round(end, 3))
+        cursor = end
+    return order, ranges
+
+
+def _pipeline_stages_payload(stage_order: list[str], stages: dict[str, str]) -> list[dict[str, str]]:
+    return [
+        {
+            "key": key,
+            "label": _WORKFLOW_STAGE_LABELS.get(key, key),
+            "status": stages.get(key, "waiting"),
+        }
+        for key in stage_order
+    ]
+
+
 def _do_workflow(
     task_id: str,
     project_id: str,
@@ -252,11 +310,6 @@ def _do_workflow(
     tm = get_task_manager()
     options = options or {}
     previous = previous or {}
-    stages = {
-        "download": "waiting",
-        "extract_audio": "waiting",
-        "transcribe": "waiting",
-    }
     db = get_db()
     row = db.execute(
         "SELECT source_url,video_path,audio_path,media_mode FROM projects WHERE id=?",
@@ -266,18 +319,44 @@ def _do_workflow(
     if not row:
         raise RuntimeError("工作流未找到项目")
 
-    if source_url and not (row["video_path"] and os.path.isfile(row["video_path"])):
+    needs_download = bool(source_url and not (row["video_path"] and os.path.isfile(row["video_path"])))
+    enable_clean = bool(options.get("enable_clean"))
+    enable_translate = bool(options.get("enable_translate"))
+    stage_order, stage_ranges = _workflow_stage_ranges(
+        needs_download=needs_download,
+        enable_clean=enable_clean,
+        enable_translate=enable_translate,
+    )
+    stages = {
+        "download": "waiting" if needs_download else "success",
+        "extract_audio": "waiting",
+        "transcribe": "waiting",
+    }
+    if enable_clean:
+        stages["clean"] = "waiting"
+    if enable_translate:
+        stages["translate"] = "waiting"
+
+    if needs_download:
+        d_start, d_end = stage_ranges["download"]
         stages["download"] = "running"
-        tm.update_task(task_id, step="download", details={"stages": stages})
-        with tm.resource_slot(task_id, "io"):
-            facade_attr("_do_download", _do_download)(
-                task_id,
-                project_id,
-                source_url,
-                progress_start=2,
-                progress_end=45,
-                completed_progress=45,
-            )
+        tm.update_task(
+            task_id,
+            step="download",
+            progress=d_start,
+            details={"stages": dict(stages), "pipeline_stages": _pipeline_stages_payload(stage_order, stages)},
+        )
+        with tm.progress_scope(task_id, d_start, d_end):
+            with tm.resource_slot(task_id, "io"):
+                facade_attr("_do_download", _do_download)(
+                    task_id,
+                    project_id,
+                    source_url,
+                    progress_start=2,
+                    progress_end=100,
+                    completed_progress=100,
+                )
+        tm.update_task(task_id, progress=d_end)
     stages["download"] = "success"
     db = get_db()
     row = db.execute(
@@ -289,11 +368,19 @@ def _do_workflow(
         raise RuntimeError("工作流未找到可用视频")
     # Always validate source, track, range and output signatures. The extractor
     # returns immediately for a valid cache; mere file existence is insufficient.
+    a_start, a_end = stage_ranges["extract_audio"]
     stages["extract_audio"] = "running"
-    tm.update_task(task_id, step="extract_audio", details={"stages": stages})
-    facade_attr("_do_extract_audio", _do_extract_audio)(
-        task_id, project_id, row["video_path"], progress_start=45, progress_end=78
+    tm.update_task(
+        task_id,
+        step="extract_audio",
+        progress=a_start,
+        details={"stages": dict(stages), "pipeline_stages": _pipeline_stages_payload(stage_order, stages)},
     )
+    with tm.progress_scope(task_id, a_start, a_end):
+        facade_attr("_do_extract_audio", _do_extract_audio)(
+            task_id, project_id, row["video_path"], progress_start=0, progress_end=100
+        )
+    tm.update_task(task_id, progress=a_end)
     stages["extract_audio"] = "success"
 
     db = get_db()
@@ -326,17 +413,25 @@ def _do_workflow(
     if reuse and previous.get("result_revision") != prepared["edit_revision"]:
         raise RuntimeError("字幕在上次任务后已经修改，请从任务面板单独运行所需的整理或翻译步骤")
     tm.update_task(task_id, details={"preparation_identity": identity})
+    t_start, t_end = stage_ranges["transcribe"]
     if not reuse:
         stages["transcribe"] = "running"
         tm.update_task(
             task_id,
             step="transcribe",
-            details={"stages": stages, "resolved_model": model},
+            progress=t_start,
+            details={
+                "stages": dict(stages),
+                "pipeline_stages": _pipeline_stages_payload(stage_order, stages),
+                "resolved_model": model,
+            },
         )
-        facade_attr("_do_transcribe", _do_transcribe)(
-            task_id, project_id, audio_path, language, model, runtime
-        )
+        with tm.progress_scope(task_id, t_start, t_end):
+            facade_attr("_do_transcribe", _do_transcribe)(
+                task_id, project_id, audio_path, language, model, runtime
+            )
     stages["transcribe"] = "success"
+    tm.update_task(task_id, progress=t_end)
 
     def save_stage_state():
         conn = get_db()
@@ -344,7 +439,14 @@ def _do_workflow(
             "SELECT edit_revision FROM projects WHERE id=?", (project_id,)
         ).fetchone()[0]
         conn.close()
-        tm.update_task(task_id, details={"stages": stages, "result_revision": revision})
+        tm.update_task(
+            task_id,
+            details={
+                "stages": dict(stages),
+                "pipeline_stages": _pipeline_stages_payload(stage_order, stages),
+                "result_revision": revision,
+            },
+        )
 
     save_stage_state()
     candidate = bool(((tm.get_task(task_id) or {}).get("details") or {}).get("candidate_ready"))
@@ -354,7 +456,7 @@ def _do_workflow(
             step="workflow_done",
             progress=100,
             message="新转写候选已生成；比较并采用后可继续整理和翻译",
-            details={"stages": stages},
+            details={"stages": dict(stages), "pipeline_stages": _pipeline_stages_payload(stage_order, stages)},
         )
         return
     for stage in ("clean", "translate"):
@@ -362,26 +464,35 @@ def _do_workflow(
             continue
         if not options.get("text_processing_consent"):
             raise RuntimeError("整理和翻译需要明确确认字幕文本处理")
+        s_start, s_end = stage_ranges[stage]
         if reuse and prior_stages.get(stage) == "success":
             stages[stage] = "success"
+            tm.update_task(task_id, progress=s_end)
             continue
         stages[stage] = "running"
-        tm.update_task(task_id, step=stage, details={"stages": stages})
+        tm.update_task(
+            task_id,
+            step=stage,
+            progress=s_start,
+            details={"stages": dict(stages), "pipeline_stages": _pipeline_stages_payload(stage_order, stages)},
+        )
         try:
-            with tm.resource_slot(task_id, "network_ai"):
-                if stage == "clean":
-                    facade_attr("_do_clean", _do_clean)(
-                        task_id, project_id, int(options.get("clean_target_length", 42))
-                    )
-                else:
-                    facade_attr("_do_translate", _do_translate)(
-                        task_id, project_id, options.get("target_language") or "zh"
-                    )
+            with tm.progress_scope(task_id, s_start, s_end):
+                with tm.resource_slot(task_id, "network_ai"):
+                    if stage == "clean":
+                        facade_attr("_do_clean", _do_clean)(
+                            task_id, project_id, int(options.get("clean_target_length", 42))
+                        )
+                    else:
+                        facade_attr("_do_translate", _do_translate)(
+                            task_id, project_id, options.get("target_language") or "zh"
+                        )
             if (tm.get_task(task_id) or {}).get("status") == "partial":
                 stages[stage] = "partial"
                 save_stage_state()
                 return
             stages[stage] = "success"
+            tm.update_task(task_id, progress=s_end)
         except Exception:
             stages[stage] = "failed"
             raise
@@ -392,7 +503,7 @@ def _do_workflow(
         step="workflow_done",
         progress=100,
         message="字幕流程已完成，可以开始校对和导出",
-        details={"stages": stages},
+        details={"stages": dict(stages), "pipeline_stages": _pipeline_stages_payload(stage_order, stages)},
     )
 
 
@@ -429,14 +540,44 @@ def retry_transcription(project_id: str, request: TranscriptionRetryRequest):
     return {"task_id": task_id, "message": "转写重试任务已创建", "model": model}
 
 
+async def _json_body_dict(request: Request) -> dict:
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" not in content_type:
+        return {}
+    try:
+        payload = await request.json()
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _normalize_target_language(value: Optional[str], fallback: str = "zh") -> str:
+    cleaned = (value or "").strip()
+    if not cleaned or cleaned.lower() == "none":
+        fb = (fallback or "zh").strip()
+        return fb if fb and fb.lower() != "none" else "zh"
+    return cleaned
+
+
 @router.post("/projects/{project_id}/clean")
-def start_clean(
+async def start_clean(
     project_id: str,
+    request: Request,
     target_length: int = Form(42),
     provider_id: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
 ):
-    """开始 AI 整理字幕（后台任务）"""
+    """开始 AI 整理字幕（后台任务，兼容 Form 与 JSON 请求体）"""
+    body = await _json_body_dict(request)
+    if "target_length" in body and body["target_length"] is not None:
+        try:
+            target_length = int(body["target_length"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "target_length 必须为整数") from exc
+    if body.get("provider_id"):
+        provider_id = str(body["provider_id"])
+    if body.get("model"):
+        model = str(body["model"])
     db = get_db()
     row = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
     db.close()
@@ -497,13 +638,24 @@ def undo_clean(project_id: str):
 
 
 @router.post("/projects/{project_id}/translate")
-def start_translate(
+async def start_translate(
     project_id: str,
+    request: Request,
     target_language: str = Form("zh"),
     provider_id: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
 ):
-    """开始 AI 翻译字幕（后台任务）"""
+    """开始 AI 翻译字幕（后台任务，兼容 Form 与 JSON 请求体）"""
+    body = await _json_body_dict(request)
+    raw_target = body.get("target_language") if "target_language" in body else target_language
+    target_language = _normalize_target_language(
+        str(raw_target) if raw_target is not None else None,
+        fallback="zh",
+    )
+    if body.get("provider_id"):
+        provider_id = str(body["provider_id"])
+    if body.get("model"):
+        model = str(body["model"])
     db = get_db()
     row = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
     db.close()

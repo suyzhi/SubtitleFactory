@@ -78,9 +78,9 @@ PYINSTALLER_ARGS=(
   --hidden-import app.main
 )
 if [ "$DISTRIBUTION_CHANNEL" != "app_store" ]; then
-  PYINSTALLER_ARGS+=(--hidden-import app.services.downloader --collect-all yt_dlp)
+  PYINSTALLER_ARGS+=(--hidden-import app.services.downloader --collect-all yt_dlp --collect-all yt_dlp_ejs)
 else
-  PYINSTALLER_ARGS+=(--exclude-module app.services.downloader --exclude-module yt_dlp)
+  PYINSTALLER_ARGS+=(--exclude-module app.services.downloader --exclude-module yt_dlp --exclude-module yt_dlp_ejs)
 fi
 "$PYTHON" -m PyInstaller "${PYINSTALLER_ARGS[@]}" sidecar_main.py
 

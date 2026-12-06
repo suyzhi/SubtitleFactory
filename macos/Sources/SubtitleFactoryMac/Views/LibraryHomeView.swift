@@ -270,17 +270,33 @@ struct LibraryHomeView: View {
                 .disabled(linkAnalysis.trimmed.isEmpty || isSubmittingLink)
             }
 
-            if !linkAnalysis.trimmed.isEmpty && !effectiveImportAsPlaylist {
-                HStack(spacing: 8) {
-                    Text("自定义名称")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("可选，留空自动使用原视频标题", text: $linkTitleText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12.5))
-                        .onSubmit {
-                            submitInlineLink()
+            if !effectiveImportAsPlaylist {
+                HStack(spacing: 12) {
+                    if !linkAnalysis.trimmed.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("自定义名称")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("可选，留空自动使用原视频标题", text: $linkTitleText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12.5))
+                                .onSubmit {
+                                    submitInlineLink()
+                                }
                         }
+                    } else {
+                        Text("粘贴单集视频链接回车即可快速导入")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("导入后自动生成字幕", isOn: $store.autoTranscribeOnLinkImport)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .font(.caption)
+                        .fixedSize()
                 }
                 .padding(.leading, 23)
             }
@@ -481,8 +497,21 @@ struct LibraryHomeView: View {
                                             ForEach(section.projects) { project in
                                                 ProjectListRowView(
                                                     project: project,
+                                                    activeTask: store.activeTask(for: project.id),
                                                     thumbnailURL: store.thumbnailURL(for: project),
                                                     onOpen: { store.openProject(project) },
+                                                    onPauseResumeTask: { task in
+                                                        Task {
+                                                            if task.isPaused {
+                                                                await store.resumeTask(task.id)
+                                                            } else {
+                                                                await store.pauseTask(task.id)
+                                                            }
+                                                        }
+                                                    },
+                                                    onCancelTask: { task in
+                                                        Task { await store.cancelTask(task.id) }
+                                                    },
                                                     onRename: {
                                                         renameText = project.title
                                                         renamingProject = project
@@ -496,8 +525,21 @@ struct LibraryHomeView: View {
                                             ForEach(section.projects) { project in
                                                 ProjectCardView(
                                                     project: project,
+                                                    activeTask: store.activeTask(for: project.id),
                                                     thumbnailURL: store.thumbnailURL(for: project),
                                                     onOpen: { store.openProject(project) },
+                                                    onPauseResumeTask: { task in
+                                                        Task {
+                                                            if task.isPaused {
+                                                                await store.resumeTask(task.id)
+                                                            } else {
+                                                                await store.pauseTask(task.id)
+                                                            }
+                                                        }
+                                                    },
+                                                    onCancelTask: { task in
+                                                        Task { await store.cancelTask(task.id) }
+                                                    },
                                                     onRename: {
                                                         renameText = project.title
                                                         renamingProject = project
@@ -1148,16 +1190,51 @@ private struct PlaylistEpisodeRowView: View {
 
 // MARK: - Standalone Project Card & Row Views
 
+private func projectStatusBadge(for project: Project, activeTask: TaskStatus?) -> (label: String, isActive: Bool, isPaused: Bool, isFailed: Bool) {
+    if let task = activeTask {
+        let pct = Int(min(max(task.progress, 0), 100).rounded())
+        if task.isPaused {
+            return ("已暂停 \(pct)%", true, true, false)
+        }
+        let verb: String
+        if task.type == "download" || task.type == "materialize_video" || task.type == "switch_media_mode" || task.step == "downloading" || task.step == "download" {
+            verb = "下载中"
+        } else if task.type == "transcode_video" {
+            verb = "转码中"
+        } else if task.type == "render" {
+            verb = "导出中"
+        } else if task.type == "clean" {
+            verb = "整理中"
+        } else if task.type == "translate" {
+            verb = "翻译中"
+        } else if task.step == "extracting_audio" || task.step == "extract_audio" {
+            verb = "提取音频"
+        } else {
+            verb = "转写中"
+        }
+        return ("\(verb) \(pct)%", true, false, false)
+    }
+    if project.segmentsCount == 0 && project.latestTaskStatus == "failed" {
+        return ("需处理", false, false, true)
+    }
+    return (project.readinessLabel, false, false, false)
+}
+
 private struct ProjectCardView: View {
     let project: Project
+    var activeTask: TaskStatus? = nil
     let thumbnailURL: URL?
     let onOpen: () -> Void
+    var onPauseResumeTask: ((TaskStatus) -> Void)? = nil
+    var onCancelTask: ((TaskStatus) -> Void)? = nil
     let onRename: () -> Void
     let onTrash: () -> Void
 
     @State private var isHovered = false
 
     var body: some View {
+        let badge = projectStatusBadge(for: project, activeTask: activeTask)
+
         Button(action: onOpen) {
             VStack(alignment: .leading, spacing: 0) {
                 Color.clear
@@ -1168,13 +1245,34 @@ private struct ProjectCardView: View {
                             .animation(ThemePalette.Spring.smooth, value: isHovered)
                     }
                     .overlay(alignment: .topTrailing) {
-                        Text(project.readinessLabel)
-                            .font(.system(size: 11, weight: .semibold))
+                        Text(badge.label)
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3.5)
-                            .background(.black.opacity(0.62), in: Capsule())
+                            .background(
+                                badge.isPaused
+                                    ? Color.orange.opacity(0.92)
+                                    : (badge.isActive
+                                        ? ThemePalette.accent.opacity(0.92)
+                                        : (badge.isFailed ? Color.orange.opacity(0.88) : Color.black.opacity(0.62))),
+                                in: Capsule()
+                            )
                             .padding(10)
+                    }
+                    .overlay(alignment: .bottomLeading) {
+                        if let task = activeTask {
+                            GeometryReader { barGeo in
+                                ZStack(alignment: .leading) {
+                                    Rectangle().fill(.black.opacity(0.42))
+                                    Rectangle()
+                                        .fill(task.isPaused ? Color.orange : ThemePalette.accent)
+                                        .frame(width: barGeo.size.width * CGFloat(min(max(task.progress, 0), 100) / 100.0))
+                                        .animation(.easeOut(duration: 0.2), value: task.progress)
+                                }
+                            }
+                            .frame(height: 3.5)
+                        }
                     }
                     .overlay(alignment: .center) {
                         if isHovered {
@@ -1207,12 +1305,44 @@ private struct ProjectCardView: View {
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
-                        Text(LanguageOption.label(for: project.language))
-                        if project.targetLanguage != "none" && !project.targetLanguage.isEmpty {
-                            Text("→ \(LanguageOption.label(for: project.targetLanguage))")
+                        if let task = activeTask {
+                            Text(task.message.isEmpty ? task.typeTitle : task.message)
+                                .font(.caption)
+                                .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
+                                .lineLimit(1)
+                            Spacer()
+                            if let onPauseResumeTask {
+                                Button {
+                                    onPauseResumeTask(task)
+                                } label: {
+                                    Image(systemName: task.isPaused ? "play.fill" : "pause.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .frame(width: 22, height: 22)
+                                }
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .help(task.isPaused ? "继续任务" : "暂停任务")
+                            }
+                            if let onCancelTask {
+                                Button(role: .destructive) {
+                                    onCancelTask(task)
+                                } label: {
+                                    Image(systemName: "stop.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .frame(width: 22, height: 22)
+                                }
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .help("终止任务")
+                            }
+                        } else {
+                            Text(LanguageOption.label(for: project.language))
+                            if project.targetLanguage != "none" && !project.targetLanguage.isEmpty {
+                                Text("→ \(LanguageOption.label(for: project.targetLanguage))")
+                            }
+                            Spacer()
+                            Text(project.sourceType == "youtube" ? "网络链接" : "本地文件")
                         }
-                        Spacer()
-                        Text(project.sourceType == "youtube" ? "网络链接" : "本地文件")
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1229,6 +1359,15 @@ private struct ProjectCardView: View {
         }
         .contextMenu {
             Button("打开工作台", action: onOpen)
+            if let task = activeTask {
+                if let onPauseResumeTask {
+                    Button(task.isPaused ? "继续任务" : "暂停任务") { onPauseResumeTask(task) }
+                }
+                if let onCancelTask {
+                    Button("终止任务", role: .destructive) { onCancelTask(task) }
+                }
+                Divider()
+            }
             Button("重命名…", action: onRename)
             Divider()
             Button("移入回收站", role: .destructive, action: onTrash)
@@ -1238,14 +1377,19 @@ private struct ProjectCardView: View {
 
 private struct ProjectListRowView: View {
     let project: Project
+    var activeTask: TaskStatus? = nil
     let thumbnailURL: URL?
     let onOpen: () -> Void
+    var onPauseResumeTask: ((TaskStatus) -> Void)? = nil
+    var onCancelTask: ((TaskStatus) -> Void)? = nil
     let onRename: () -> Void
     let onTrash: () -> Void
 
     @State private var isHovered = false
 
     var body: some View {
+        let badge = projectStatusBadge(for: project, activeTask: activeTask)
+
         HStack(spacing: 14) {
             ProjectThumbnailView(primaryURL: thumbnailURL, trackingProjectId: project.id)
                 .frame(width: 82, height: 46)
@@ -1275,15 +1419,41 @@ private struct ProjectListRowView: View {
 
             Spacer(minLength: 12)
 
-            Text(project.readinessLabel)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(project.segmentsCount > 0 ? ThemePalette.accent : .secondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(
-                    (project.segmentsCount > 0 ? ThemePalette.accent : Color.gray).opacity(0.10),
-                    in: Capsule()
-                )
+            if let task = activeTask {
+                HStack(spacing: 8) {
+                    ProgressView(value: min(max(task.progress, 0), 100), total: 100)
+                        .progressViewStyle(.linear)
+                        .tint(task.isPaused ? .orange : ThemePalette.accent)
+                        .frame(width: 72)
+
+                    Text(badge.label)
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
+
+                    if let onPauseResumeTask {
+                        Button(task.isPaused ? "继续" : "暂停") { onPauseResumeTask(task) }
+                            .buttonStyle(.glass)
+                            .tint(task.isPaused ? ThemePalette.accent : nil)
+                            .controlSize(.small)
+                    }
+                    if let onCancelTask {
+                        Button("终止", role: .destructive) { onCancelTask(task) }
+                            .buttonStyle(.glass)
+                            .tint(nil)
+                            .controlSize(.small)
+                    }
+                }
+            } else {
+                Text(badge.label)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(badge.isFailed ? Color.orange : (project.segmentsCount > 0 ? ThemePalette.accent : .secondary))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        (badge.isFailed ? Color.orange : (project.segmentsCount > 0 ? ThemePalette.accent : Color.gray)).opacity(0.11),
+                        in: Capsule()
+                    )
+            }
 
             Button("打开", action: onOpen)
                 .buttonStyle(.glass)
@@ -1310,6 +1480,15 @@ private struct ProjectListRowView: View {
         }
         .contextMenu {
             Button("打开工作台", action: onOpen)
+            if let task = activeTask {
+                if let onPauseResumeTask {
+                    Button(task.isPaused ? "继续任务" : "暂停任务") { onPauseResumeTask(task) }
+                }
+                if let onCancelTask {
+                    Button("终止任务", role: .destructive) { onCancelTask(task) }
+                }
+                Divider()
+            }
             Button("重命名…", action: onRename)
             Divider()
             Button("移入回收站", role: .destructive, action: onTrash)

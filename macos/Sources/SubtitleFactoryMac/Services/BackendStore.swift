@@ -30,6 +30,9 @@ final class BackendStore: ObservableObject {
     @Published var activeProject: Project?
     @Published var segments: [SubtitleSegment] = []
     @Published var globalTasks: [TaskStatus] = []
+    @Published private(set) var activeTaskByProjectId: [String: TaskStatus] = [:]
+    @Published private(set) var currentPrimaryTask: TaskStatus?
+    @Published var dismissedTaskBannerIds: Set<String> = []
     @Published var models: [TranscriptionModelInfo] = []
     @Published var recommendedModelId: String = "auto"
 
@@ -80,6 +83,12 @@ final class BackendStore: ObservableObject {
     @Published var toastMessage: String?
     @Published var isBusyOperation: Bool = false
     @Published var busyHint: String?
+    @Published var autoTranscribeOnLinkImport: Bool = true {
+        didSet {
+            UserDefaults.standard.set(autoTranscribeOnLinkImport, forKey: Self.autoTranscribeLinkDefaultsKey)
+        }
+    }
+    @Published var pendingCandidates: [TranscriptionCandidateRun] = []
 
     private(set) var lastInitialLoadMs: Double?
 
@@ -89,16 +98,36 @@ final class BackendStore: ObservableObject {
     private var processExitSource: DispatchSourceProcess?
     private var stdinWriteHandle: FileHandle?
     private var pollTask: Task<Void, Never>?
+    private var pollWakeContinuation: CheckedContinuation<Void, Never>?
+    private var pollSleepTask: Task<Void, Never>?
+    private var lastTasksVersion: Int = 0
+    private var lastActiveProjectsSyncAt: CFAbsoluteTime = 0
+    private var lastActiveSegmentsSyncAt: CFAbsoluteTime = 0
+    private var lastObservedDraftCount: Int = 0
+    private var cancelledAutoTranscodeProjects: Set<String> = []
     private var toastTask: Task<Void, Never>?
     private let imageCache = NSCache<NSString, NSImage>()
     private var inFlightThumbnails: [String: Task<NSImage?, Never>] = [:]
     private var segmentsCache: [String: [SubtitleSegment]] = [:]
     private var qualityCache: [String: [QualityIssue]] = [:]
+    private var dismissedCandidateIds: Set<String> = []
+    private var autoTranscodeRequestedProjects: Set<String> = []
+    private var seenTerminalTaskIds: Set<String> = []
+    private var didSeedInitialTasks: Bool = false
+    private var inFlightModelPrepares: [String: String] = [:]
 
     private static let subtitleStyleDefaultsKey = "subtitle_factory_native_subtitle_style_v1"
+    private static let autoTranscribeLinkDefaultsKey = "subtitle_factory_auto_transcribe_link_v1"
+    private static let defaultTargetLanguageDefaultsKey = "subtitle_factory_default_target_language_v1"
 
     init() {
         imageCache.countLimit = 300
+        if UserDefaults.standard.object(forKey: Self.autoTranscribeLinkDefaultsKey) != nil {
+            autoTranscribeOnLinkImport = UserDefaults.standard.bool(forKey: Self.autoTranscribeLinkDefaultsKey)
+        }
+        if let savedTarget = UserDefaults.standard.string(forKey: Self.defaultTargetLanguageDefaultsKey) {
+            selectedTargetLanguage = LanguageOption.normalizedTargetCode(savedTarget, fallback: "zh")
+        }
         if let data = UserDefaults.standard.data(forKey: Self.subtitleStyleDefaultsKey),
            let decoded = try? JSONDecoder().decode(SubtitleStyleConfig.self, from: data) {
             subtitleStyle = decoded
@@ -142,12 +171,97 @@ final class BackendStore: ObservableObject {
         globalTasks.first(where: \.isActive)
     }
 
+    var prominentBannerTask: TaskStatus? {
+        if let active = currentPrimaryTask {
+            return active
+        }
+        return globalTasks.first { task in
+            task.status == "failed" && !dismissedTaskBannerIds.contains(task.id)
+        }
+    }
+
+    func activeTask(for projectId: String) -> TaskStatus? {
+        activeTaskByProjectId[projectId]
+    }
+
+    func projectTitle(for projectId: String) -> String {
+        if let active = activeProject, active.id == projectId {
+            return active.title
+        }
+        if let proj = projects.first(where: { $0.id == projectId }) {
+            return proj.title
+        }
+        for detail in playlistBatches {
+            if let match = detail.items.compactMap(\.project).first(where: { $0.id == projectId }) {
+                return match.title
+            }
+        }
+        return "后台任务"
+    }
+
+    func dismissTaskBanner(_ taskId: String) {
+        dismissedTaskBannerIds.insert(taskId)
+    }
+
+    func openTaskProject(_ task: TaskStatus) {
+        if let target = projects.first(where: { $0.id == task.projectId }) {
+            openProject(target)
+            return
+        }
+        for detail in playlistBatches {
+            if let match = detail.items.compactMap(\.project).first(where: { $0.id == task.projectId }) {
+                openProject(match)
+                return
+            }
+        }
+    }
+
+    func applyDebugSnapshotTasksJSON(_ json: String) {
+        guard ProcessInfo.processInfo.environment["SUBTITLE_FACTORY_DEBUG_SNAPSHOT_DIR"] != nil,
+              let data = json.data(using: .utf8),
+              let decoded = try? decoder.decode([TaskStatus].self, from: data) else {
+            return
+        }
+        globalTasks = decoded
+        rebuildTaskDerivedState()
+    }
+
+    private func rebuildTaskDerivedState() {
+        var map: [String: TaskStatus] = [:]
+        for task in globalTasks where task.isActive && !task.projectId.isEmpty {
+            if let existing = map[task.projectId] {
+                if task.status == "running" && existing.status != "running" {
+                    map[task.projectId] = task
+                }
+            } else {
+                map[task.projectId] = task
+            }
+        }
+        activeTaskByProjectId = map
+
+        if let pid = activeProject?.id, let projActive = map[pid] {
+            currentPrimaryTask = projActive
+        } else if let running = globalTasks.first(where: { $0.status == "running" }) {
+            currentPrimaryTask = running
+        } else {
+            currentPrimaryTask = globalTasks.first(where: \.isActive)
+        }
+    }
+
+    var visiblePendingCandidates: [TranscriptionCandidateRun] {
+        pendingCandidates.filter { $0.status == "candidate" && !dismissedCandidateIds.contains($0.id) }
+    }
+
     var totalSubtitlesCount: Int {
         projects.reduce(0) { $0 + $1.segmentsCount }
     }
 
     var dataDirectoryURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        if let envDataDir = ProcessInfo.processInfo.environment["SUBTITLE_FACTORY_DATA_DIR"],
+           !envDataDir.isEmpty {
+            return URL(fileURLWithPath: envDataDir)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/com.subtitlefactory.desktop/data")
     }
 
@@ -184,6 +298,10 @@ final class BackendStore: ObservableObject {
     func shutdown() {
         pollTask?.cancel()
         pollTask = nil
+        pollSleepTask?.cancel()
+        pollSleepTask = nil
+        pollWakeContinuation?.resume()
+        pollWakeContinuation = nil
         processExitSource?.cancel()
         processExitSource = nil
         if let handle = stdinWriteHandle {
@@ -466,6 +584,31 @@ final class BackendStore: ObservableObject {
         }
     }
 
+    private func wakePolling() {
+        lastTasksVersion = 0
+        pollSleepTask?.cancel()
+        pollSleepTask = nil
+        if let continuation = pollWakeContinuation {
+            pollWakeContinuation = nil
+            continuation.resume()
+        }
+    }
+
+    private func waitForNextPoll(nanoseconds: UInt64) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            pollWakeContinuation = continuation
+            pollSleepTask?.cancel()
+            pollSleepTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                guard let self else { return }
+                if let pending = self.pollWakeContinuation {
+                    self.pollWakeContinuation = nil
+                    pending.resume()
+                }
+            }
+        }
+    }
+
     private func startBootstrapAndPolling() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
@@ -491,8 +634,8 @@ final class BackendStore: ObservableObject {
 
             while !Task.isCancelled {
                 let hasWork = self.activeTasksCount > 0 || self.playlistBatches.contains(where: \.batch.isActive)
-                let sleepNs: UInt64 = hasWork ? 1_000_000_000 : 5_000_000_000
-                try? await Task.sleep(nanoseconds: sleepNs)
+                let sleepNs: UInt64 = hasWork ? 250_000_000 : 2_500_000_000
+                await self.waitForNextPoll(nanoseconds: sleepNs)
                 if Task.isCancelled { break }
                 await self.pollTick()
             }
@@ -503,7 +646,7 @@ final class BackendStore: ObservableObject {
         let startTime = CFAbsoluteTimeGetCurrent()
         async let p: Void = refreshProjects()
         async let b: Void = refreshPlaylistBatches()
-        async let t: Void = refreshGlobalTasks()
+        async let t: Void = refreshGlobalTasks(forceFull: true)
         _ = await (p, b, t)
         lastInitialLoadMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
 
@@ -621,14 +764,41 @@ final class BackendStore: ObservableObject {
     }
 
     private func pollTick() async {
+        let prevMap = Dictionary(uniqueKeysWithValues: globalTasks.map { ($0.id, $0) })
         let hadActive = activeTasksCount > 0 || playlistBatches.contains(where: \.batch.isActive)
         await refreshGlobalTasks()
         let hasActive = activeTasksCount > 0 || playlistBatches.contains(where: \.batch.isActive)
+        guard hadActive || hasActive else { return }
 
-        if hadActive || hasActive {
+        let now = CFAbsoluteTimeGetCurrent()
+        var structuralChange = false
+        for task in globalTasks {
+            guard let prev = prevMap[task.id] else {
+                structuralChange = true
+                break
+            }
+            if prev.status != task.status || prev.step != task.step {
+                structuralChange = true
+                break
+            }
+        }
+
+        if structuralChange || (now - lastActiveProjectsSyncAt) >= 3.0 {
+            lastActiveProjectsSyncAt = now
             await refreshProjects()
-            await refreshPlaylistBatches()
-            if let pid = activeProject?.id {
+            if !playlistBatches.isEmpty || playlistBatches.contains(where: \.batch.isActive) {
+                await refreshPlaylistBatches()
+            }
+        }
+
+        if let pid = activeProject?.id {
+            let activeDrafts = activeTaskByProjectId[pid]?.details?.generatedSegments ?? 0
+            let draftsAdvanced = activeDrafts > lastObservedDraftCount
+            if draftsAdvanced {
+                lastObservedDraftCount = activeDrafts
+            }
+            if structuralChange || (draftsAdvanced && (now - lastActiveSegmentsSyncAt) >= 1.5) {
+                lastActiveSegmentsSyncAt = now
                 await refreshProjectDetail(projectId: pid)
             }
         }
@@ -710,9 +880,21 @@ final class BackendStore: ObservableObject {
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
+    nonisolated private static func thumbnailCacheKey(for url: URL) -> NSString {
+        if (url.host == "127.0.0.1" || url.host == "localhost"),
+           var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.query = nil
+            comps.fragment = nil
+            if let canonical = comps.string {
+                return canonical as NSString
+            }
+        }
+        return url.absoluteString as NSString
+    }
+
     func cachedThumbnail(primaryURL: URL?, fallbackURL: URL? = nil) -> NSImage? {
         for candidate in [primaryURL, fallbackURL].compactMap({ $0 }) {
-            if let cached = imageCache.object(forKey: candidate.absoluteString as NSString) {
+            if let cached = imageCache.object(forKey: Self.thumbnailCacheKey(for: candidate)) {
                 return cached
             }
         }
@@ -721,14 +903,14 @@ final class BackendStore: ObservableObject {
 
     func cachedThumbnailImage(for project: Project) -> NSImage? {
         if let url = thumbnailURL(for: project),
-           let cached = imageCache.object(forKey: url.absoluteString as NSString) {
+           let cached = imageCache.object(forKey: Self.thumbnailCacheKey(for: url)) {
             return cached
         }
         for detail in playlistBatches {
             if let item = detail.items.first(where: { $0.project?.id == project.id }),
                let raw = item.thumbnailUrl,
                let url = URL(string: raw),
-               let cached = imageCache.object(forKey: url.absoluteString as NSString) {
+               let cached = imageCache.object(forKey: Self.thumbnailCacheKey(for: url)) {
                 return cached
             }
         }
@@ -741,7 +923,7 @@ final class BackendStore: ObservableObject {
         }
         let candidates = [primaryURL, fallbackURL].compactMap { $0 }
         guard !candidates.isEmpty else { return nil }
-        let dedupKey = candidates.map(\.absoluteString).joined(separator: "|")
+        let dedupKey = candidates.map { Self.thumbnailCacheKey(for: $0) as String }.joined(separator: "|")
         if let existing = inFlightThumbnails[dedupKey] {
             return await existing.value
         }
@@ -752,7 +934,7 @@ final class BackendStore: ObservableObject {
 
         let task = Task<NSImage?, Never> {
             for candidate in candidates {
-                let cacheKey = candidate.absoluteString as NSString
+                let cacheKey = Self.thumbnailCacheKey(for: candidate)
                 if let cached = cache.object(forKey: cacheKey) {
                     return cached
                 }
@@ -872,14 +1054,76 @@ final class BackendStore: ObservableObject {
         }
     }
 
-    func refreshGlobalTasks() async {
+    func refreshGlobalTasks(forceFull: Bool = false) async {
         do {
-            let resp: TasksListResponse = try await requestJSON("/api/tasks?limit=80")
+            let since = forceFull ? 0 : lastTasksVersion
+            let resp: TasksListResponse = try await requestJSON(
+                "/api/tasks?limit=80&include_logs=false&since_version=\(since)"
+            )
+            if resp.unchanged == true {
+                return
+            }
+            if let ver = resp.version, ver > 0 {
+                lastTasksVersion = ver
+            }
+            if !didSeedInitialTasks {
+                didSeedInitialTasks = true
+                for t in resp.tasks where !t.isActive {
+                    seenTerminalTaskIds.insert(t.id)
+                    if t.isFailed {
+                        dismissedTaskBannerIds.insert(t.id)
+                    }
+                }
+            } else {
+                let newlyFinished = resp.tasks.filter { !$0.isActive && !seenTerminalTaskIds.contains($0.id) }
+                for t in newlyFinished {
+                    seenTerminalTaskIds.insert(t.id)
+                }
+                if !newlyFinished.isEmpty {
+                    await handleNewlyFinishedTasks(newlyFinished)
+                }
+            }
             if globalTasks != resp.tasks {
                 globalTasks = resp.tasks
+                rebuildTaskDerivedState()
             }
         } catch {
             // Keep existing task snapshot on transient error.
+        }
+    }
+
+    private func handleNewlyFinishedTasks(_ finished: [TaskStatus]) async {
+        let finishedIds = Set(finished.map(\.id))
+        inFlightModelPrepares = inFlightModelPrepares.filter { !finishedIds.contains($0.value) }
+
+        if finished.contains(where: { $0.type == "prepare_model" && $0.status == "success" }) {
+            await refreshModels()
+            showToast("模型下载完成，现已就绪")
+        }
+
+        if finished.contains(where: { $0.type == "render" && $0.status == "success" }) {
+            showToast("MP4 烧录成片已生成，可在「导出」页另存或打开所在文件夹", durationSeconds: 4.0)
+        }
+
+        if let transcodeDone = finished.first(where: { $0.type == "transcode_video" && $0.status == "success" }) {
+            await refreshProjects()
+            if activeProject?.id == transcodeDone.projectId {
+                await refreshProjectDetail(projectId: transcodeDone.projectId)
+            }
+            showToast("视频已转换为原生可播放格式")
+        }
+
+        if let activeId = activeProject?.id,
+           finished.contains(where: { $0.projectId == activeId && ($0.type == "workflow" || $0.type == "transcribe") && $0.status == "success" }) {
+            await refreshTranscriptionCandidates(projectId: activeId)
+            await refreshQualityIssues(projectId: activeId)
+        }
+
+        if let failedTask = finished.first(where: {
+            $0.status == "failed" && ($0.projectId == activeProject?.id || $0.type == "prepare_model")
+        }) {
+            let reason = (failedTask.error?.isEmpty == false ? failedTask.error : nil) ?? failedTask.message
+            showToast(reason.isEmpty ? "\(failedTask.typeTitle)失败" : "\(failedTask.typeTitle)失败：\(reason)", durationSeconds: 4.5)
         }
     }
 
@@ -901,16 +1145,30 @@ final class BackendStore: ObservableObject {
         }
     }
 
+    private var defaultTargetLanguageCode: String {
+        LanguageOption.normalizedTargetCode(
+            UserDefaults.standard.string(forKey: Self.defaultTargetLanguageDefaultsKey),
+            fallback: "zh"
+        )
+    }
+
     func openProject(_ project: Project) {
         activeProject = project
         studioMode = .subtitles
         selectedSourceLanguage = project.language
-        selectedTargetLanguage = project.targetLanguage
+        selectedTargetLanguage = LanguageOption.normalizedTargetCode(
+            project.targetLanguage,
+            fallback: defaultTargetLanguageCode
+        )
         segments = segmentsCache[project.id] ?? []
         qualityIssues = qualityCache[project.id] ?? []
+        pendingCandidates = []
+        lastObservedDraftCount = activeTaskByProjectId[project.id]?.details?.generatedSegments ?? 0
+        rebuildTaskDerivedState()
         Task {
             await refreshProjectDetail(projectId: project.id)
             await refreshQualityIssues(projectId: project.id)
+            await refreshTranscriptionCandidates(projectId: project.id)
         }
     }
 
@@ -918,10 +1176,43 @@ final class BackendStore: ObservableObject {
         activeProject = nil
         segments = []
         qualityIssues = []
+        pendingCandidates = []
         jumpSegmentRequest = nil
         inspectorVisible = false
         isPlayerFullscreen = false
         isTheaterMode = false
+        selectedTargetLanguage = defaultTargetLanguageCode
+        lastObservedDraftCount = 0
+        rebuildTaskDerivedState()
+    }
+
+    func setTargetLanguage(_ code: String, for project: Project? = nil) async {
+        let normalized = LanguageOption.normalizedTargetCode(code, fallback: defaultTargetLanguageCode)
+        selectedTargetLanguage = normalized
+        UserDefaults.standard.set(normalized, forKey: Self.defaultTargetLanguageDefaultsKey)
+        guard let project else { return }
+        if var active = activeProject, active.id == project.id {
+            active.targetLanguage = normalized
+            activeProject = active
+        }
+        if let idx = projects.firstIndex(where: { $0.id == project.id }) {
+            projects[idx].targetLanguage = normalized
+        }
+        do {
+            let updated: Project = try await requestJSON(
+                "/api/projects/\(project.id)",
+                method: "PATCH",
+                body: ["target_language": normalized]
+            )
+            if activeProject?.id == project.id {
+                activeProject = updated
+            }
+            if let idx = projects.firstIndex(where: { $0.id == project.id }) {
+                projects[idx] = updated
+            }
+        } catch {
+            showToast("保存目标语言失败：\(error.localizedDescription)")
+        }
     }
 
     func refreshProjectDetail(projectId: String) async {
@@ -941,6 +1232,57 @@ final class BackendStore: ObservableObject {
         } catch {
             showToast("加载项目详情失败：\(error.localizedDescription)")
         }
+    }
+
+    func refreshTranscriptionCandidates(projectId: String) async {
+        do {
+            let resp: TranscriptionCandidatesResponse = try await requestJSON("/api/projects/\(projectId)/transcription-candidates")
+            if activeProject?.id == projectId {
+                pendingCandidates = resp.candidates
+            }
+        } catch {
+            // Optional when opening projects without prior candidates.
+        }
+    }
+
+    func acceptTranscriptionCandidate(projectId: String, runId: String) async {
+        isBusyOperation = true
+        busyHint = "正在应用新转写字幕…"
+        defer {
+            isBusyOperation = false
+            busyHint = nil
+        }
+        do {
+            let rev = activeProject?.id == projectId ? (activeProject?.editRevision ?? 0) : 0
+            let resp: EditorOperationResponse
+            do {
+                resp = try await requestJSON(
+                    "/api/projects/\(projectId)/transcription-candidates/\(runId)/accept?expected_revision=\(rev)",
+                    method: "POST",
+                    body: [:]
+                )
+            } catch let nsError as NSError where nsError.code == 409 {
+                await refreshProjectDetail(projectId: projectId)
+                let latestRev = activeProject?.id == projectId ? (activeProject?.editRevision ?? 0) : 0
+                resp = try await requestJSON(
+                    "/api/projects/\(projectId)/transcription-candidates/\(runId)/accept?expected_revision=\(latestRev)",
+                    method: "POST",
+                    body: [:]
+                )
+            }
+            applyEditorResult(resp, projectId: projectId)
+            pendingCandidates.removeAll { $0.id == runId }
+            await refreshTranscriptionCandidates(projectId: projectId)
+            await refreshQualityIssues(projectId: projectId)
+            showToast("已采用新转写的 \(resp.segments.count) 条字幕")
+        } catch {
+            showToast("应用候选字幕失败：\(error.localizedDescription)")
+        }
+    }
+
+    func dismissTranscriptionCandidate(runId: String) {
+        dismissedCandidateIds.insert(runId)
+        pendingCandidates.removeAll { $0.id == runId }
     }
 
     private func applyEditorResult(_ resp: EditorOperationResponse, projectId: String) {
@@ -1230,32 +1572,83 @@ final class BackendStore: ObservableObject {
         }
     }
 
+    private func applySingleTaskSnapshot(_ updated: TaskStatus) {
+        if !updated.isActive {
+            seenTerminalTaskIds.insert(updated.id)
+        }
+        if let idx = globalTasks.firstIndex(where: { $0.id == updated.id }) {
+            globalTasks[idx] = updated
+        } else {
+            globalTasks.insert(updated, at: 0)
+        }
+        rebuildTaskDerivedState()
+    }
+
     func pauseTask(_ taskId: String) async {
+        let previousSnapshot = globalTasks
+        if let idx = globalTasks.firstIndex(where: { $0.id == taskId }) {
+            globalTasks[idx].status = "paused"
+            let oldMsg = globalTasks[idx].message
+            if !oldMsg.hasPrefix("已暂停") {
+                globalTasks[idx].message = oldMsg.isEmpty ? "正在暂停…" : "已暂停 · \(oldMsg)"
+            }
+            rebuildTaskDerivedState()
+        }
         do {
-            try await requestVoid("/api/tasks/\(taskId)/pause", method: "POST", body: [:])
-            await refreshGlobalTasks()
+            let updated: TaskStatus = try await requestJSON("/api/tasks/\(taskId)/pause", method: "POST", body: [:])
+            applySingleTaskSnapshot(updated)
+            wakePolling()
             showToast("任务已暂停", durationSeconds: 1.6)
         } catch {
+            globalTasks = previousSnapshot
+            rebuildTaskDerivedState()
+            await refreshGlobalTasks(forceFull: true)
             showToast("暂停失败：\(error.localizedDescription)")
         }
     }
 
     func resumeTask(_ taskId: String) async {
+        let previousSnapshot = globalTasks
+        if let idx = globalTasks.firstIndex(where: { $0.id == taskId }) {
+            globalTasks[idx].status = "running"
+            if globalTasks[idx].message.hasPrefix("已暂停") {
+                globalTasks[idx].message = "正在继续处理…"
+            }
+            rebuildTaskDerivedState()
+        }
         do {
-            try await requestVoid("/api/tasks/\(taskId)/resume", method: "POST", body: [:])
-            await refreshGlobalTasks()
+            let updated: TaskStatus = try await requestJSON("/api/tasks/\(taskId)/resume", method: "POST", body: [:])
+            applySingleTaskSnapshot(updated)
+            wakePolling()
             showToast("任务已继续", durationSeconds: 1.6)
         } catch {
+            globalTasks = previousSnapshot
+            rebuildTaskDerivedState()
+            await refreshGlobalTasks(forceFull: true)
             showToast("继续失败：\(error.localizedDescription)")
         }
     }
 
     func cancelTask(_ taskId: String) async {
+        let previousSnapshot = globalTasks
+        if let target = globalTasks.first(where: { $0.id == taskId }), target.type == "transcode_video" {
+            cancelledAutoTranscodeProjects.insert(target.projectId)
+            autoTranscodeRequestedProjects.insert(target.projectId)
+        }
+        if let idx = globalTasks.firstIndex(where: { $0.id == taskId }) {
+            globalTasks[idx].status = "cancelled"
+            globalTasks[idx].message = "任务已终止"
+            rebuildTaskDerivedState()
+        }
         do {
-            try await requestVoid("/api/tasks/\(taskId)/cancel", method: "POST", body: [:])
-            await refreshGlobalTasks()
+            let updated: TaskStatus = try await requestJSON("/api/tasks/\(taskId)/cancel", method: "POST", body: [:])
+            applySingleTaskSnapshot(updated)
+            wakePolling()
             showToast("任务已终止", durationSeconds: 1.6)
         } catch {
+            globalTasks = previousSnapshot
+            rebuildTaskDerivedState()
+            await refreshGlobalTasks(forceFull: true)
             showToast("终止失败：\(error.localizedDescription)")
         }
     }
@@ -1438,7 +1831,7 @@ final class BackendStore: ObservableObject {
                     "source_type": "local",
                     "title": title,
                     "language": selectedSourceLanguage,
-                    "target_language": selectedTargetLanguage
+                    "target_language": LanguageOption.normalizedTargetCode(selectedTargetLanguage, fallback: defaultTargetLanguageCode)
                 ]
             )
 
@@ -1485,42 +1878,70 @@ final class BackendStore: ObservableObject {
         let cleanURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanURL.isEmpty else { return false }
         isBusyOperation = true
-        busyHint = "正在创建链接项目并开始下载…"
+        busyHint = autoTranscribeOnLinkImport
+            ? "正在创建项目并启动下载与自动转写…"
+            : "正在创建链接项目并开始下载…"
         defer {
             isBusyOperation = false
             busyHint = nil
         }
         do {
+            let normalizedTarget = LanguageOption.normalizedTargetCode(selectedTargetLanguage, fallback: defaultTargetLanguageCode)
             var payload: [String: Any] = [
                 "source_type": "youtube",
                 "source_url": cleanURL,
                 "language": selectedSourceLanguage,
-                "target_language": selectedTargetLanguage,
+                "target_language": normalizedTarget,
                 "media_mode": "local"
             ]
             let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanTitle.isEmpty { payload["title"] = cleanTitle }
 
             let created: ProjectCreateResponse = try await requestJSON("/api/projects", method: "POST", body: payload)
-            let boundary = "Boundary-\(UUID().uuidString)"
-            var req = try makeRequest(
-                path: "/api/projects/\(created.projectId)/download",
-                method: "POST",
-                contentType: "multipart/form-data; boundary=\(boundary)"
-            )
-            var formBody = Data()
-            formBody.append(Data("--\(boundary)\r\n".utf8))
-            formBody.append(Data("Content-Disposition: form-data; name=\"url\"\r\n\r\n".utf8))
-            formBody.append(Data("\(cleanURL)\r\n--\(boundary)--\r\n".utf8))
-            req.httpBody = formBody
-            _ = try await performData(req)
+            if autoTranscribeOnLinkImport {
+                let canClean = enableCleanAfterTranscribe && isAIProviderReady(aiAssignments.cleanProviderId)
+                let canTranslate = enableTranslateAfterTranscribe
+                    && isAIProviderReady(aiAssignments.translateProviderId)
+                var workflowPayload: [String: Any] = [
+                    "model": selectedModelId,
+                    "language": selectedSourceLanguage,
+                    "source_url": cleanURL,
+                    "enable_clean": canClean,
+                    "enable_translate": canTranslate,
+                    "target_language": normalizedTarget,
+                    "text_processing_consent": canClean || canTranslate
+                ]
+                let runtime = resolvedRuntimeForSelectedModel()
+                if !runtime.isEmpty {
+                    workflowPayload["runtime"] = runtime
+                }
+                let _: TaskTriggerResponse = try await requestJSON(
+                    "/api/projects/\(created.projectId)/workflow",
+                    method: "POST",
+                    body: workflowPayload
+                )
+            } else {
+                let boundary = "Boundary-\(UUID().uuidString)"
+                var req = try makeRequest(
+                    path: "/api/projects/\(created.projectId)/download",
+                    method: "POST",
+                    contentType: "multipart/form-data; boundary=\(boundary)"
+                )
+                var formBody = Data()
+                formBody.append(Data("--\(boundary)\r\n".utf8))
+                formBody.append(Data("Content-Disposition: form-data; name=\"url\"\r\n\r\n".utf8))
+                formBody.append(Data("\(cleanURL)\r\n--\(boundary)--\r\n".utf8))
+                req.httpBody = formBody
+                _ = try await performData(req)
+            }
 
             await refreshProjects()
-            await refreshGlobalTasks()
+            await refreshGlobalTasks(forceFull: true)
+            wakePolling()
             if let proj = projects.first(where: { $0.id == created.projectId }) {
                 openProject(proj)
             }
-            showToast("已开始下载并创建项目")
+            showToast(autoTranscribeOnLinkImport ? "已开始下载并自动生成字幕" : "已开始下载并创建项目")
             return true
         } catch {
             showToast("链接创建失败：\(error.localizedDescription)")
@@ -1545,7 +1966,7 @@ final class BackendStore: ObservableObject {
             "model": selectedModelId,
             "runtime": runtime,
             "language": selectedSourceLanguage,
-            "target_language": selectedTargetLanguage,
+            "target_language": LanguageOption.normalizedTargetCode(selectedTargetLanguage, fallback: defaultTargetLanguageCode),
             "ai_authorized": aiAuthorized,
             "stages": [
                 "transcribe": enableTranscribe,
@@ -1667,24 +2088,223 @@ final class BackendStore: ObservableObject {
         }
     }
 
-    func startTranscriptionWorkflow(for project: Project) async {
+    private func resolvedRuntimeForSelectedModel() -> String {
+        if !selectedRuntimeId.isEmpty {
+            return selectedRuntimeId
+        }
+        if selectedModelId == "auto" {
+            return ""
+        }
+        if let m = models.first(where: { $0.id == selectedModelId }) {
+            return m.selectedRuntime ?? m.runtimes?.first(where: \.available)?.id ?? ""
+        }
+        return ""
+    }
+
+    private func isAIProviderReady(_ providerId: String) -> Bool {
+        if aiProviders.isEmpty { return true }
+        return aiProviders.first(where: { $0.providerId == providerId })?.hasApiKey ?? false
+    }
+
+    func activeModelPrepareTask(for modelId: String) -> TaskStatus? {
+        if let tid = inFlightModelPrepares[modelId],
+           let tracked = globalTasks.first(where: { $0.id == tid && $0.isActive }) {
+            return tracked
+        }
+        return globalTasks.first {
+            $0.type == "prepare_model" && $0.isActive && $0.details?.modelId == modelId
+        }
+    }
+
+    func prepareTranscriptionModel(_ model: TranscriptionModelInfo) async {
+        if activeModelPrepareTask(for: model.id) != nil {
+            showToast("模型「\(model.name)」正在下载中")
+            return
+        }
+        let runtime = model.selectedRuntime
+            ?? model.runtimes?.first(where: \.available)?.id
+            ?? "cpu"
         do {
+            let resp: ModelPrepareResponse = try await requestJSON(
+                "/api/transcription/models/\(model.id)/prepare",
+                method: "POST",
+                body: [
+                    "runtime": runtime,
+                    "repair": false
+                ]
+            )
+            inFlightModelPrepares[model.id] = resp.taskId
+            await refreshGlobalTasks(forceFull: true)
+            wakePolling()
+            showToast("已开始下载模型：\(model.name)")
+        } catch {
+            showToast("模型下载启动失败：\(error.localizedDescription)")
+        }
+    }
+
+    func ensurePlayableVideo(for project: Project, manual: Bool = false) async {
+        if !manual && ProcessInfo.processInfo.environment["SUBTITLE_FACTORY_DEBUG_SNAPSHOT_DIR"] != nil {
+            return
+        }
+        if manual {
+            cancelledAutoTranscodeProjects.remove(project.id)
+        } else if autoTranscodeRequestedProjects.contains(project.id)
+            || cancelledAutoTranscodeProjects.contains(project.id) {
+            return
+        }
+        if globalTasks.contains(where: { $0.projectId == project.id && $0.type == "transcode_video" && $0.isActive }) {
+            return
+        }
+        autoTranscodeRequestedProjects.insert(project.id)
+        do {
+            let resp: EnsurePlayableVideoResponse = try await requestJSON(
+                "/api/projects/\(project.id)/ensure-playable-video",
+                method: "POST",
+                body: [:]
+            )
+            if let taskId = resp.taskId, !taskId.isEmpty {
+                await refreshGlobalTasks(forceFull: true)
+                wakePolling()
+                showToast("检测到非原生视频编码，正在硬件加速转换为可播放格式…", durationSeconds: 4.0)
+            } else if resp.alreadyPlayable == true && manual {
+                showToast("当前视频已支持原生播放")
+            }
+        } catch {
+            if manual {
+                showToast("视频格式转换失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func downloadProjectMedia(_ project: Project) async {
+        guard let sourceUrl = project.sourceUrl, !sourceUrl.isEmpty else {
+            showToast("该项目没有可重新下载的链接")
+            return
+        }
+        do {
+            let boundary = "Boundary-\(UUID().uuidString)"
+            var req = try makeRequest(
+                path: "/api/projects/\(project.id)/download",
+                method: "POST",
+                contentType: "multipart/form-data; boundary=\(boundary)"
+            )
+            var formBody = Data()
+            formBody.append(Data("--\(boundary)\r\n".utf8))
+            formBody.append(Data("Content-Disposition: form-data; name=\"url\"\r\n\r\n".utf8))
+            formBody.append(Data("\(sourceUrl)\r\n--\(boundary)--\r\n".utf8))
+            req.httpBody = formBody
+            _ = try await performData(req)
+            await refreshGlobalTasks(forceFull: true)
+            wakePolling()
+            showToast("已重新开始下载视频")
+        } catch {
+            showToast("重新下载失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func dismissFailedBanners(for projectId: String) {
+        for task in globalTasks where task.projectId == projectId && task.isFailed {
+            dismissedTaskBannerIds.insert(task.id)
+        }
+    }
+
+    func retryTask(_ task: TaskStatus, for project: Project) async {
+        dismissedTaskBannerIds.insert(task.id)
+        dismissFailedBanners(for: project.id)
+        switch task.type {
+        case "download", "materialize_video", "switch_media_mode":
+            await downloadProjectMedia(project)
+        case "transcode_video":
+            await ensurePlayableVideo(for: project, manual: true)
+        case "clean":
+            await runAIClean(for: project)
+        case "translate":
+            await runAITranslate(for: project)
+        case "render":
+            await exportProject(project, format: "mp4", bilingual: true)
+        default:
+            await startTranscriptionWorkflow(for: project)
+        }
+    }
+
+    func hardsubExportURL(for project: Project) -> URL? {
+        let url = dataDirectoryURL.appendingPathComponent("exports/\(project.id)_hardsub.mp4")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return fileSize > 0 ? url : nil
+    }
+
+    func saveHardsubVideo(for project: Project) {
+        guard let sourceURL = hardsubExportURL(for: project) else {
+            showToast("未找到已生成的 MP4 成片，请先导出")
+            return
+        }
+        let safeBase = project.title.replacingOccurrences(of: "/", with: "-")
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(safeBase)_双语字幕成片.mp4"
+        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.copyItem(at: sourceURL, to: dest)
+            showToast("已保存成片至 \(dest.lastPathComponent)")
+        } catch {
+            showToast("保存成片失败：\(error.localizedDescription)")
+        }
+    }
+
+    func revealHardsubVideoInFinder(for project: Project) {
+        guard let sourceURL = hardsubExportURL(for: project) else {
+            showToast("未找到已生成的 MP4 成片")
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([sourceURL])
+    }
+
+    func startTranscriptionWorkflow(for project: Project) async {
+        dismissFailedBanners(for: project.id)
+        let normalizedTarget = LanguageOption.normalizedTargetCode(
+            selectedTargetLanguage,
+            fallback: defaultTargetLanguageCode
+        )
+        if enableCleanAfterTranscribe && !isAIProviderReady(aiAssignments.cleanProviderId) {
+            showToast("请先为所选 AI 服务配置 API 密钥后再开启自动整理/翻译")
+            openSettings(tab: .ai)
+            return
+        }
+        if enableTranslateAfterTranscribe
+            && !isAIProviderReady(aiAssignments.translateProviderId) {
+            showToast("请先为所选 AI 服务配置 API 密钥后再开启自动整理/翻译")
+            openSettings(tab: .ai)
+            return
+        }
+        do {
+            let willTranslate = enableTranslateAfterTranscribe
             var payload: [String: Any] = [
                 "model": selectedModelId,
                 "language": selectedSourceLanguage,
                 "enable_clean": enableCleanAfterTranscribe,
-                "enable_translate": enableTranslateAfterTranscribe,
-                "target_language": selectedTargetLanguage
+                "enable_translate": willTranslate,
+                "target_language": normalizedTarget,
+                "text_processing_consent": enableCleanAfterTranscribe || willTranslate
             ]
-            if !selectedRuntimeId.isEmpty {
-                payload["runtime"] = selectedRuntimeId
+            if !project.videoAvailable, let sourceUrl = project.sourceUrl, !sourceUrl.isEmpty {
+                payload["source_url"] = sourceUrl
+            }
+            let runtime = resolvedRuntimeForSelectedModel()
+            if !runtime.isEmpty {
+                payload["runtime"] = runtime
             }
             let _: TaskTriggerResponse = try await requestJSON(
                 "/api/projects/\(project.id)/workflow",
                 method: "POST",
                 body: payload
             )
-            await refreshGlobalTasks()
+            await refreshGlobalTasks(forceFull: true)
+            wakePolling()
             showToast("已开始语音转写任务")
         } catch {
             showToast("启动转写失败：\(error.localizedDescription)")
@@ -1692,13 +2312,20 @@ final class BackendStore: ObservableObject {
     }
 
     func runAIClean(for project: Project) async {
+        dismissFailedBanners(for: project.id)
+        guard isAIProviderReady(aiAssignments.cleanProviderId) else {
+            showToast("请先为所选 AI 服务配置 API 密钥后再进行校对整理")
+            openSettings(tab: .ai)
+            return
+        }
         do {
             let _: TaskTriggerResponse = try await requestJSON(
                 "/api/projects/\(project.id)/clean",
                 method: "POST",
                 body: [:]
             )
-            await refreshGlobalTasks()
+            await refreshGlobalTasks(forceFull: true)
+            wakePolling()
             showToast("已开始 AI 校对整理")
         } catch {
             showToast("AI 整理失败：\(error.localizedDescription)")
@@ -1706,14 +2333,34 @@ final class BackendStore: ObservableObject {
     }
 
     func runAITranslate(for project: Project) async {
+        dismissFailedBanners(for: project.id)
+        guard isAIProviderReady(aiAssignments.translateProviderId) else {
+            showToast("请先为所选 AI 服务配置 API 密钥后再进行字幕翻译")
+            openSettings(tab: .ai)
+            return
+        }
+        let targetLang = LanguageOption.normalizedTargetCode(
+            selectedTargetLanguage,
+            fallback: defaultTargetLanguageCode
+        )
+        selectedTargetLanguage = targetLang
+        UserDefaults.standard.set(targetLang, forKey: Self.defaultTargetLanguageDefaultsKey)
+        if var active = activeProject, active.id == project.id {
+            active.targetLanguage = targetLang
+            activeProject = active
+        }
+        if let idx = projects.firstIndex(where: { $0.id == project.id }) {
+            projects[idx].targetLanguage = targetLang
+        }
         do {
             let _: TaskTriggerResponse = try await requestJSON(
                 "/api/projects/\(project.id)/translate",
                 method: "POST",
-                body: ["target_language": selectedTargetLanguage]
+                body: ["target_language": targetLang]
             )
-            await refreshGlobalTasks()
-            showToast("已开始 AI 翻译为 \(LanguageOption.label(for: selectedTargetLanguage))")
+            await refreshGlobalTasks(forceFull: true)
+            wakePolling()
+            showToast("已开始 AI 翻译为 \(LanguageOption.label(for: targetLang))")
         } catch {
             showToast("AI 翻译失败：\(error.localizedDescription)")
         }
@@ -1749,7 +2396,8 @@ final class BackendStore: ObservableObject {
                 ]
             )
             if let taskId = resp.taskId, !taskId.isEmpty {
-                await refreshGlobalTasks()
+                await refreshGlobalTasks(forceFull: true)
+                wakePolling()
                 showToast(resp.message ?? "正在后台合成成片，可在任务中心查看进度")
                 return
             }

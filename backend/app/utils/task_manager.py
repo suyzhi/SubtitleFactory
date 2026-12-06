@@ -7,14 +7,44 @@
 
 import json
 import logging
+import os
+import signal
 import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _signal_process(proc: Any, sig: int) -> None:
+    """Safely send a POSIX signal to a registered subprocess or its isolated process group."""
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 1 and hasattr(os, "killpg"):
+        try:
+            if hasattr(proc, "poll") and proc.poll() is not None:
+                return
+            pgid = os.getpgid(pid)
+            if pgid > 1 and pgid != os.getpgrp():
+                os.killpg(pgid, sig)
+                return
+            os.kill(pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+    try:
+        if hasattr(proc, "poll") and proc.poll() is not None:
+            return
+        if sig == getattr(signal, "SIGTERM", 15) and hasattr(proc, "terminate"):
+            proc.terminate()
+        elif sig == getattr(signal, "SIGKILL", 9) and hasattr(proc, "kill"):
+            proc.kill()
+        elif hasattr(proc, "send_signal"):
+            proc.send_signal(sig)
+    except Exception:
+        logger.debug("Subprocess signal %s failed", sig, exc_info=True)
 
 
 class TaskCancelled(Exception):
@@ -37,6 +67,10 @@ class TaskManager:
         self._lock = threading.RLock()
         self._pause_conditions: dict[str, threading.Condition] = {}
         self._futures: dict[str, Future] = {}
+        self._processes: dict[str, dict[int, Any]] = {}
+        self._cancel_hooks: dict[str, dict[str, Callable[[], None]]] = {}
+        self._progress_scopes: dict[str, list[tuple[float, float, bool]]] = {}
+        self._version: int = 1
         self._maintenance_reason: str | None = None
         self._active_api_mutations = 0
         self._held_resources = threading.local()
@@ -45,6 +79,15 @@ class TaskManager:
             "ml": threading.Semaphore(1), "ffmpeg": threading.Semaphore(1),
             "io": threading.Semaphore(2), "network_ai": threading.Semaphore(2),
         }
+
+    @property
+    def state_version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def _bump_version_locked(self) -> int:
+        self._version += 1
+        return self._version
 
     def create_task(
         self, project_id: Optional[str], task_type: str, *, priority: int = 0,
@@ -87,41 +130,105 @@ class TaskManager:
                 )
             self._tasks[task_id] = task
             self._pause_conditions[task_id] = threading.Condition(self._lock)
+            self._bump_version_locked()
             self._persist(task)
         logger.info(f"[TaskManager] 创建任务: {task_id} ({task_type})")
         return task_id
 
+    @contextmanager
+    def progress_scope(
+        self,
+        task_id: str,
+        start: float,
+        end: float,
+        *,
+        monotonic: bool = True,
+    ):
+        """Map inner 0..100 progress updates onto [start, end] monotonically."""
+        s = max(0.0, min(100.0, float(start)))
+        e = max(s, min(100.0, float(end)))
+        scope = (s, e, bool(monotonic))
+        with self._lock:
+            stack = self._progress_scopes.setdefault(task_id, [])
+            stack.append(scope)
+        try:
+            yield
+        finally:
+            with self._lock:
+                stack = self._progress_scopes.get(task_id)
+                if stack:
+                    if stack[-1] == scope:
+                        stack.pop()
+                    elif scope in stack:
+                        stack.remove(scope)
+                    if not stack:
+                        self._progress_scopes.pop(task_id, None)
+
+    def _map_progress_locked(
+        self, task_id: str, raw_progress: float, *, allow_decrease: bool = False
+    ) -> float:
+        p = max(0.0, min(100.0, float(raw_progress)))
+        scopes = self._progress_scopes.get(task_id) or []
+        monotonic = True
+        for s, e, scope_monotonic in reversed(scopes):
+            p = s + (p / 100.0) * (e - s)
+            if not scope_monotonic:
+                monotonic = False
+        p = max(0.0, min(100.0, p))
+        if monotonic and not allow_decrease:
+            task = self._tasks.get(task_id)
+            if task and task.get("status") in ("pending", "running", "paused"):
+                prev = float(task.get("progress") or 0.0)
+                if p < prev:
+                    return prev
+        return p
+
     def update_task(self, task_id: str, **kwargs):
         """更新任务状态（线程安全）
 
-        支持传入 details dict 和 logs list：
+        支持传入 details dict、logs list 及 allow_decrease bool：
         - details: 会被合并到现有 details 中
         - logs: 会被合并到现有 logs 中
         """
         with self._lock:
-            if task_id in self._tasks:
+            task = self._tasks.get(task_id)
+            if task is not None:
                 # Cancellation is terminal. A worker may still be returning from
                 # a blocking library call, so never let a late progress/success
                 # update revive a cancelled task.
-                if self._tasks[task_id]["status"] == "cancelled":
+                if task["status"] == "cancelled":
                     return
 
-                # 分离特殊字段
                 details = kwargs.pop("details", None)
                 logs = kwargs.pop("logs", None)
+                allow_decrease = bool(kwargs.pop("allow_decrease", False))
+                if "attempt" in kwargs:
+                    try:
+                        if int(kwargs["attempt"]) > int(task.get("attempt") or 1):
+                            allow_decrease = True
+                    except (TypeError, ValueError):
+                        pass
 
-                # 合并 details
+                if "progress" in kwargs and kwargs["progress"] is not None:
+                    kwargs["progress"] = self._map_progress_locked(
+                        task_id, kwargs["progress"], allow_decrease=allow_decrease
+                    )
+
+                # Don't overwrite the "paused" message from a background ticker race
+                if task["status"] == "paused" and kwargs.get("status") is None:
+                    if "message" in kwargs:
+                        task["details"]["pre_pause_message"] = str(kwargs.pop("message") or "")
+
                 if details is not None and isinstance(details, dict):
-                    self._tasks[task_id]["details"].update(details)
+                    task["details"].update(details)
 
-                # 合并 logs
                 if logs is not None and isinstance(logs, list):
-                    self._tasks[task_id]["logs"].extend(logs)
+                    task["logs"].extend(logs)
 
-                # 更新其他字段
-                self._tasks[task_id].update(kwargs)
-                self._tasks[task_id]["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                self._persist(self._tasks[task_id])
+                task.update(kwargs)
+                task["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                self._bump_version_locked()
+                self._persist(task)
 
     def add_log(self, task_id: str, level: str = "info",
                 step: str = "", message: str = "",
@@ -150,6 +257,7 @@ class TaskManager:
                     return
                 self._tasks[task_id]["logs"].append(log_entry)
                 self._tasks[task_id]["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                self._bump_version_locked()
                 self._persist(self._tasks[task_id])
         logger.info(f"[TaskManager] [{level.upper()}] {step}: {message}")
 
@@ -335,41 +443,112 @@ class TaskManager:
             logger.debug("Task restore unavailable", exc_info=True)
             return None
 
+    def register_process(self, task_id: str, proc: Any) -> None:
+        """Track a live child process so pause/resume/cancel control it immediately."""
+        should_stop = False
+        should_cancel = False
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task and task.get("status") == "cancelled":
+                should_cancel = True
+            else:
+                procs = self._processes.setdefault(task_id, {})
+                procs[id(proc)] = proc
+                if task and task.get("status") == "paused":
+                    should_stop = True
+        if should_cancel:
+            _signal_process(proc, getattr(signal, "SIGCONT", 18))
+            _signal_process(proc, getattr(signal, "SIGTERM", 15))
+            raise TaskCancelled("任务已终止")
+        if should_stop:
+            _signal_process(proc, getattr(signal, "SIGSTOP", 17))
+
+    def unregister_process(self, task_id: str, proc: Any) -> None:
+        with self._lock:
+            procs = self._processes.get(task_id)
+            if procs:
+                procs.pop(id(proc), None)
+                if not procs:
+                    self._processes.pop(task_id, None)
+
+    def register_cancel_hook(self, task_id: str, hook: Callable[[], None]) -> str:
+        """Register an immediate callback (e.g. close HTTP client) on cancellation."""
+        hook_id = str(uuid.uuid4())
+        run_now = False
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task and task.get("status") == "cancelled":
+                run_now = True
+            else:
+                self._cancel_hooks.setdefault(task_id, {})[hook_id] = hook
+        if run_now:
+            try:
+                hook()
+            except Exception:
+                pass
+            raise TaskCancelled("任务已终止")
+        return hook_id
+
+    def unregister_cancel_hook(self, task_id: str, hook_id: str | None) -> None:
+        if not hook_id:
+            return
+        with self._lock:
+            hooks = self._cancel_hooks.get(task_id)
+            if hooks:
+                hooks.pop(hook_id, None)
+                if not hooks:
+                    self._cancel_hooks.pop(task_id, None)
+
     def pause_task(self, task_id: str) -> bool:
-        """Request a cooperative pause for a pending/running task."""
+        """Pause a pending/running task and freeze any registered subprocesses."""
+        procs: list[Any] = []
         with self._lock:
             task = self._tasks.get(task_id)
             if not task or task["status"] not in ("pending", "running"):
                 return False
+            prev_msg = str(task.get("message") or "").strip()
+            if prev_msg and not prev_msg.startswith("已暂停"):
+                task["details"]["pre_pause_message"] = prev_msg
             task["status"] = "paused"
-            task["message"] = "已暂停"
+            task["message"] = f"已暂停 · {prev_msg}" if prev_msg else "已暂停"
             task["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            procs = list((self._processes.get(task_id) or {}).values())
+            self._bump_version_locked()
             self._persist(task)
-            return True
+        sigstop = getattr(signal, "SIGSTOP", None)
+        if sigstop is not None:
+            for proc in procs:
+                _signal_process(proc, sigstop)
+        return True
 
     def resume_task(self, task_id: str) -> bool:
-        """Resume a cooperatively paused task."""
+        """Resume a paused task and thaw any registered subprocesses."""
+        procs: list[Any] = []
         with self._lock:
             task = self._tasks.get(task_id)
             if not task or task["status"] != "paused":
                 return False
+            prev_msg = str((task.get("details") or {}).pop("pre_pause_message", "") or "").strip()
             task["status"] = "running"
-            task["message"] = "已继续处理"
+            task["message"] = prev_msg or "正在继续处理…"
             task["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            procs = list((self._processes.get(task_id) or {}).values())
             condition = self._pause_conditions.get(task_id)
             if condition:
                 condition.notify_all()
+            self._bump_version_locked()
             self._persist(task)
-            return True
+        sigcont = getattr(signal, "SIGCONT", None)
+        if sigcont is not None:
+            for proc in procs:
+                _signal_process(proc, sigcont)
+        return True
 
     def cancel_task(self, task_id: str) -> bool:
-        """Cooperatively terminate a pending, running, or paused task.
-
-        Paused workers are notified immediately. Pending futures are cancelled
-        when the executor has not started them yet; otherwise the worker exits at
-        its next checkpoint.
-        """
+        """Immediately terminate a pending, running, or paused task and its subprocesses."""
         task_type = ""
+        procs: list[Any] = []
+        hooks: list[Callable[[], None]] = []
         with self._lock:
             task = self._tasks.get(task_id)
             if not task:
@@ -383,7 +562,14 @@ class TaskManager:
             task["status"] = "cancelled"
             task_type = str(task.get("type") or "")
             task["message"] = "任务已终止"
-            task["details"]["stages"] = {key: "cancelled" if value == "running" else value for key, value in (task["details"].get("stages") or {}).items()}
+            task["details"]["stages"] = {
+                key: "cancelled" if value in ("running", "paused") else value
+                for key, value in (task["details"].get("stages") or {}).items()
+            }
+            if isinstance(task["details"].get("pipeline_stages"), list):
+                for entry in task["details"]["pipeline_stages"]:
+                    if isinstance(entry, dict) and entry.get("status") in ("running", "paused"):
+                        entry["status"] = "cancelled"
             task["error"] = None
             task["updated_at"] = now
             task["logs"].append({
@@ -391,7 +577,7 @@ class TaskManager:
                 "level": "info",
                 "step": task.get("step", ""),
                 "message": "任务已终止",
-                "detail": "已请求在安全检查点停止后台处理",
+                "detail": "已请求立即停止后台处理与子进程",
                 "suggestion": "",
             })
 
@@ -400,13 +586,40 @@ class TaskManager:
             if future:
                 future.cancel()
                 if not future.done():
-                    task["message"] = "已请求停止，正在等待当前处理片段结束"
+                    task["message"] = "正在终止任务…"
                 else:
                     task["details"]["worker_stopped"] = True
+            procs = list((self._processes.get(task_id) or {}).values())
+            hooks = list((self._cancel_hooks.get(task_id) or {}).values())
             condition = self._pause_conditions.get(task_id)
             if condition:
                 condition.notify_all()
+            self._bump_version_locked()
             self._persist(task)
+
+        for hook in hooks:
+            try:
+                hook()
+            except Exception:
+                logger.debug("Cancel hook failed", exc_info=True)
+
+        if procs:
+            sigcont = getattr(signal, "SIGCONT", None)
+            sigterm = getattr(signal, "SIGTERM", 15)
+            sigkill = getattr(signal, "SIGKILL", 9)
+            for proc in procs:
+                if sigcont is not None:
+                    _signal_process(proc, sigcont)
+                _signal_process(proc, sigterm)
+
+            def _force_kill_stragglers() -> None:
+                for p in procs:
+                    _signal_process(p, sigkill)
+
+            timer = threading.Timer(0.4, _force_kill_stragglers)
+            timer.daemon = True
+            timer.start()
+
         if task_type == "clip_render_batch":
             try:
                 from ..models.database import get_db
@@ -565,6 +778,7 @@ class TaskManager:
                         task["message"] = "任务已终止"
                         task["details"].update(worker_stopped=True, is_generating_segments=False, is_postprocessing=False,
                                                worker_stop_seconds=round(time.time() - task["details"].get("cancel_requested_at", time.time()), 3))
+                        self._bump_version_locked()
                         self._persist(task)
 
         future = self._executor.submit(_wrapper)

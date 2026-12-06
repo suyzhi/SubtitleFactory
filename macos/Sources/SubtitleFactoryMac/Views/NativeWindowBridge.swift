@@ -168,6 +168,7 @@ enum WindowDebugSnapshotter {
             NSApp.activate(ignoringOtherApps: true)
             try? await Task.sleep(nanoseconds: 350_000_000)
 
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("00_library_home.png"))
             writeReport(buildLayoutReport(for: mainWindow), to: outputDir.appendingPathComponent("layout_report.txt"))
 
             var perfLines: [String] = [
@@ -337,6 +338,48 @@ enum WindowDebugSnapshotter {
                 try? await Task.sleep(nanoseconds: 480_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("08_theater_full_window.png"))
 
+                // Active task HUD + quick workflow task controls (running & paused)
+                withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
+                    store.isTheaterMode = false
+                    store.studioMode = .subtitles
+                }
+                try? await Task.sleep(nanoseconds: 420_000_000)
+                let runningMockJSON = """
+                [{
+                    "id": "snap-task-1",
+                    "project_id": "\(proj.id)",
+                    "type": "workflow",
+                    "status": "running",
+                    "step": "transcribe",
+                    "progress": 63.4,
+                    "message": "CoreML Parakeet 转写中 · 已生成 84 条字幕",
+                    "recoverable": false,
+                    "details": {
+                        "generated_segments": 84,
+                        "pipeline_stages": [
+                            {"key": "download", "label": "下载", "status": "success"},
+                            {"key": "extract_audio", "label": "音频", "status": "success"},
+                            {"key": "transcribe", "label": "转写", "status": "running"},
+                            {"key": "clean", "label": "整理", "status": "pending"},
+                            {"key": "translate", "label": "翻译", "status": "pending"}
+                        ]
+                    },
+                    "created_at": "",
+                    "updated_at": ""
+                }]
+                """
+                store.applyDebugSnapshotTasksJSON(runningMockJSON)
+                try? await Task.sleep(nanoseconds: 320_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("13_live_task_hud_running.png"))
+
+                let pausedMockJSON = runningMockJSON
+                    .replacingOccurrences(of: "\"status\": \"running\"", with: "\"status\": \"paused\"")
+                    .replacingOccurrences(of: "CoreML Parakeet 转写中 · 已生成 84 条字幕", with: "任务已暂停：CoreML Parakeet 转写中")
+                store.applyDebugSnapshotTasksJSON(pausedMockJSON)
+                try? await Task.sleep(nanoseconds: 320_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("14_live_task_hud_paused.png"))
+
+                store.applyDebugSnapshotTasksJSON("[]")
                 store.appearanceMode = savedAppearance
             }
 

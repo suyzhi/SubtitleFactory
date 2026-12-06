@@ -16,17 +16,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
 
 
-def _task_dict(row) -> dict:
+def _task_dict(row, *, include_logs: bool = True) -> dict:
     task = dict(row)
-    for key, fallback in (("details", {}), ("logs", []), ("available_actions", [])):
+    keys = ("details", "logs", "available_actions") if include_logs else ("details", "available_actions")
+    for key in keys:
+        fallback = {} if key == "details" else []
         value = task.get(key)
         if isinstance(value, type(fallback)):
             task[key] = value
         else:
             try:
-                task[key] = json.loads(value or json.dumps(fallback))
+                task[key] = json.loads(value or ("{}" if key == "details" else "[]"))
             except (TypeError, json.JSONDecodeError):
                 task[key] = fallback
+    if not include_logs:
+        task["logs"] = []
     task["recoverable"] = bool(task.get("recoverable"))
     task["suggestion"] = (
         task.get("suggestion")
@@ -36,22 +40,44 @@ def _task_dict(row) -> dict:
     return task
 
 
+_TASK_SUMMARY_COLUMNS = (
+    "id, project_id, type, status, step, progress, message, error, error_code, "
+    "recoverable, available_actions, parent_task_id, attempt, details, created_at, "
+    "updated_at, priority, resource_class, max_attempts, next_retry_at"
+)
+
+
 @router.get("/tasks")
-def list_tasks(status: str = "", limit: int = 100):
-    """Global task drawer source, including tasks restored after restart."""
+def list_tasks(
+    status: str = "",
+    limit: int = 100,
+    include_logs: bool = True,
+    since_version: int = 0,
+):
+    """Global task drawer source, including fast unchanged/summary polling."""
+    current_version = task_manager.state_version
+    if since_version > 0 and since_version == current_version and not status:
+        return {"tasks": [], "version": current_version, "unchanged": True}
+
+    columns = "*" if include_logs else _TASK_SUMMARY_COLUMNS
+    clamped_limit = max(1, min(limit, 500))
     db = get_db()
     try:
         if status:
             rows = db.execute(
-                "SELECT * FROM tasks WHERE status=? ORDER BY priority DESC,updated_at DESC,rowid DESC LIMIT ?",
-                (status, max(1, min(limit, 500))),
+                f"SELECT {columns} FROM tasks WHERE status=? ORDER BY priority DESC,updated_at DESC,rowid DESC LIMIT ?",
+                (status, clamped_limit),
             ).fetchall()
         else:
             rows = db.execute(
-                "SELECT * FROM tasks ORDER BY priority DESC,updated_at DESC,rowid DESC LIMIT ?",
-                (max(1, min(limit, 500)),),
+                f"SELECT {columns} FROM tasks ORDER BY priority DESC,updated_at DESC,rowid DESC LIMIT ?",
+                (clamped_limit,),
             ).fetchall()
-        return {"tasks": [_task_dict(row) for row in rows]}
+        return {
+            "tasks": [_task_dict(row, include_logs=include_logs) for row in rows],
+            "version": current_version,
+            "unchanged": False,
+        }
     finally:
         db.close()
 

@@ -213,7 +213,8 @@ def _do_video_export(
         raise RuntimeError("项目不存在")
     stages = {"download_video": "waiting", "render_video": "waiting"}
     video_path = row["video_path"]
-    if not video_path or not os.path.isfile(video_path):
+    needs_download = not video_path or not os.path.isfile(video_path)
+    if needs_download:
         if row["source_type"] != "youtube" or not row["source_url"]:
             raise RuntimeError("视频文件不存在，且项目没有可重新下载的链接")
         stages["download_video"] = "running"
@@ -224,43 +225,48 @@ def _do_video_export(
             message="首次视频导出：正在下载并保留本地视频",
             details={"stages": stages, "format": fmt},
         )
-        facade_attr("_do_download", _do_download)(
-            task_id,
-            project_id,
-            row["source_url"],
-            preserve_metadata=True,
-            progress_start=2,
-            progress_end=52,
-            completed_progress=52,
-            materialization_reason="video_export",
-        )
+        with tm.progress_scope(task_id, 0, 50):
+            facade_attr("_do_download", _do_download)(
+                task_id,
+                project_id,
+                row["source_url"],
+                preserve_metadata=True,
+                progress_start=2,
+                progress_end=100,
+                completed_progress=100,
+                materialization_reason="video_export",
+            )
         row = _project_row(project_id)
         video_path = row["video_path"] if row else None
+    else:
+        stages["download_video"] = "success"
     if not video_path or not os.path.isfile(video_path):
         raise RuntimeError("本地视频准备失败，无法压制字幕")
     stages["download_video"] = "success"
     stages["render_video"] = "running"
+    render_start = 50.0 if needs_download else 2.0
     tm.update_task(
         task_id,
         step="rendering",
-        progress=55,
+        progress=render_start,
         message="本地视频已就绪，正在压制字幕",
         details={"stages": stages, "format": fmt},
     )
-    burn_subtitles(
-        task_id,
-        video_path,
-        subtitle_path,
-        output_path,
-        project_id,
-        bilingual=bilingual,
-        style_settings=style_settings,
-    )
+    with tm.progress_scope(task_id, render_start, 99.0):
+        burn_subtitles(
+            task_id,
+            video_path,
+            subtitle_path,
+            output_path,
+            project_id,
+            bilingual=bilingual,
+            style_settings=style_settings,
+        )
     stages["render_video"] = "success"
     tm.update_task(
         task_id,
         step="render_done",
-        progress=95,
+        progress=99,
         message="视频压制完成",
         details={"stages": stages, "format": fmt},
     )

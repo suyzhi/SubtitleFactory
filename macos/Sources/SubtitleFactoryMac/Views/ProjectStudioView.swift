@@ -153,6 +153,39 @@ struct ProjectStudioView: View {
         store.activeProjectTasks.first(where: \.isActive)
     }
 
+    private var activeMediaTask: TaskStatus? {
+        store.activeProjectTasks.first { task in
+            guard task.isActive else { return false }
+            if ["download", "transcode_video", "materialize_video", "switch_media_mode"].contains(task.type) {
+                return true
+            }
+            if task.type == "workflow"
+                && (task.step == "download" || task.step == "downloading" || task.step == "remuxing" || task.step.isEmpty)
+                && store.videoPlaybackURL(for: project) == nil {
+                return true
+            }
+            return false
+        }
+    }
+
+    private var latestFailedProjectTask: TaskStatus? {
+        guard activeProjectTask == nil else { return nil }
+        guard let latest = store.activeProjectTasks.first else { return nil }
+        return latest.status == "failed" ? latest : nil
+    }
+
+    private var latestFailedMediaTask: TaskStatus? {
+        guard let failed = latestFailedProjectTask else { return nil }
+        if ["download", "transcode_video", "materialize_video", "switch_media_mode", "workflow"].contains(failed.type) {
+            return failed
+        }
+        return nil
+    }
+
+    private var activeRenderTask: TaskStatus? {
+        store.activeProjectTasks.first { $0.type == "render" && $0.isActive }
+    }
+
     private var isImmersivePlayer: Bool {
         store.isPlayerFullscreen || store.isTheaterMode
     }
@@ -220,6 +253,31 @@ struct ProjectStudioView: View {
                             videoHeight: animatedVideoH,
                             chromeHeight: animatedChromeH,
                             hideVideoCanvas: hidePlayerForHeroTransition,
+                            activeMediaTask: activeMediaTask,
+                            latestFailedMediaTask: latestFailedMediaTask,
+                            fallbackCoverImage: store.cachedThumbnailImage(for: project),
+                            onRetryMediaTask: {
+                                if let failed = latestFailedMediaTask {
+                                    Task { await store.retryTask(failed, for: project) }
+                                } else {
+                                    Task { await store.downloadProjectMedia(project) }
+                                }
+                            },
+                            onRepairIncompatibleVideo: {
+                                Task { await store.ensurePlayableVideo(for: project, manual: true) }
+                            },
+                            onPauseResumeMediaTask: { task in
+                                Task {
+                                    if task.isPaused {
+                                        await store.resumeTask(task.id)
+                                    } else {
+                                        await store.pauseTask(task.id)
+                                    }
+                                }
+                            },
+                            onCancelMediaTask: { task in
+                                Task { await store.cancelTask(task.id) }
+                            },
                             onToggleTheater: toggleTheaterMode,
                             onToggleFullscreen: togglePlayerFullscreen
                         )
@@ -232,6 +290,12 @@ struct ProjectStudioView: View {
             .background(isImmersivePlayer ? Color.black : ThemePalette.canvas(for: colorScheme))
         }
         .onAppear {
+            playerController.onIncompatibleVideoDetected = { _ in
+                Task { @MainActor in
+                    let target = store.activeProject ?? project
+                    await store.ensurePlayableVideo(for: target)
+                }
+            }
             playerController.load(url: store.videoPlaybackURL(for: project))
             rebuildSegmentCaches()
             playerController.updateSegments(store.segments)
@@ -248,6 +312,12 @@ struct ProjectStudioView: View {
             editingIndex = nil
             selectedIndex = nil
             inlineFocusedField = nil
+            playerController.onIncompatibleVideoDetected = { _ in
+                Task { @MainActor in
+                    let target = store.activeProject ?? project
+                    await store.ensurePlayableVideo(for: target)
+                }
+            }
             playerController.load(url: store.videoPlaybackURL(for: project))
             rebuildSegmentCaches()
             playerController.updateSegments(store.segments)
@@ -255,6 +325,9 @@ struct ProjectStudioView: View {
         }
         .onChange(of: project.videoPath) { _, _ in
             playerController.load(url: store.videoPlaybackURL(for: project))
+        }
+        .onChange(of: store.videoPlaybackURL(for: project)) { _, nextURL in
+            playerController.load(url: nextURL)
         }
         .onChange(of: store.segments) { _, _ in
             rebuildSegmentCaches()
@@ -415,7 +488,11 @@ struct ProjectStudioView: View {
     }
 
     private var quickWorkflowBar: some View {
-        HStack(spacing: 8) {
+        let hasActiveTask = activeProjectTask != nil
+        let targetLangCode = LanguageOption.normalizedTargetCode(store.selectedTargetLanguage)
+        let targetLangLabel = LanguageOption.label(for: targetLangCode)
+
+        return HStack(spacing: 8) {
             Button {
                 Task { await store.startTranscriptionWorkflow(for: project) }
             } label: {
@@ -424,7 +501,7 @@ struct ProjectStudioView: View {
             }
             .buttonStyle(.glassProminent)
             .tint(ThemePalette.accent)
-            .disabled(store.connectionState != .connected)
+            .disabled(store.connectionState != .connected || hasActiveTask)
 
             Button {
                 Task { await store.runAIClean(for: project) }
@@ -434,17 +511,46 @@ struct ProjectStudioView: View {
             }
             .buttonStyle(.glass)
             .tint(nil)
-            .disabled(store.segments.isEmpty)
+            .disabled(store.segments.isEmpty || hasActiveTask)
 
-            Button {
-                Task { await store.runAITranslate(for: project) }
-            } label: {
-                Text("翻译")
-                    .font(.system(size: 12.5, weight: .medium))
+            HStack(spacing: 3) {
+                Button {
+                    Task { await store.runAITranslate(for: project) }
+                } label: {
+                    Text("翻译 · \(targetLangLabel)")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.glass)
+                .tint(nil)
+                .disabled(store.segments.isEmpty || hasActiveTask)
+                .help("使用 AI 将字幕翻译为 \(targetLangLabel)")
+
+                Menu {
+                    ForEach(LanguageOption.targetOptions) { opt in
+                        Button {
+                            Task { await store.setTargetLanguage(opt.code, for: project) }
+                        } label: {
+                            if opt.code == targetLangCode {
+                                Label(opt.label, systemImage: "checkmark")
+                            } else {
+                                Text(opt.label)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(hasActiveTask)
+                .help("切换翻译目标语言")
             }
-            .buttonStyle(.glass)
-            .tint(nil)
-            .disabled(store.segments.isEmpty || store.selectedTargetLanguage == "none")
 
             Button {
                 store.pickAndImportSubtitleFile(for: project)
@@ -454,52 +560,105 @@ struct ProjectStudioView: View {
             }
             .buttonStyle(.glass)
             .tint(nil)
+            .disabled(hasActiveTask)
             .help("导入外挂字幕 (.srt / .vtt / .ass)")
 
             Spacer(minLength: 8)
 
             if let task = activeProjectTask {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     ProgressView(value: min(max(task.progress, 0), 100), total: 100)
                         .progressViewStyle(.linear)
-                        .frame(width: 56)
-                    Text("\(Int(task.progress))%")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(ThemePalette.accent)
+                        .tint(task.isPaused ? .orange : ThemePalette.accent)
+                        .frame(width: 64)
+                    Text("\(Int(task.progress.rounded()))%")
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
+                        .contentTransition(.numericText())
+                    if !task.message.isEmpty {
+                        Text(task.message)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 140, alignment: .leading)
+                    }
 
-                    if task.status == "running" {
-                        Button {
-                            Task { await store.pauseTask(task.id) }
-                        } label: {
-                            Image(systemName: "pause.fill")
-                                .font(.system(size: 10))
-                        }
-                        .buttonStyle(.plain)
-                        .help("暂停任务")
-                    } else if task.status == "paused" {
+                    if task.isPaused {
                         Button {
                             Task { await store.resumeTask(task.id) }
                         } label: {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 10))
+                            HStack(spacing: 4) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("继续")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(ThemePalette.accent, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help("继续任务")
+                    } else {
+                        Button {
+                            Task { await store.pauseTask(task.id) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "pause.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("暂停")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(ThemePalette.surface(for: colorScheme), in: Capsule())
+                            .overlay(Capsule().strokeBorder(ThemePalette.cardStroke(for: colorScheme), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
                     }
 
                     Button {
                         Task { await store.cancelTask(task.id) }
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("终止")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.red.opacity(colorScheme == .dark ? 0.22 : 0.13), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("终止任务")
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(ThemePalette.surfaceInset(for: colorScheme), in: Capsule())
+            } else if let failed = latestFailedProjectTask {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                    Text(failed.error ?? (failed.message.isEmpty ? "\(failed.typeTitle)失败" : failed.message))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 150, alignment: .leading)
+                    Button("重试") {
+                        Task { await store.retryTask(failed, for: project) }
+                    }
+                    .buttonStyle(.glass)
+                    .tint(nil)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Color.orange.opacity(0.11), in: Capsule())
             } else {
                 Button {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
@@ -787,26 +946,190 @@ struct ProjectStudioView: View {
 
             Divider().opacity(0.45)
 
-            if store.segments.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "text.bubble")
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundStyle(.secondary)
-                    Text("暂无字幕内容")
-                        .font(.headline)
-                    Text("可在右上角打开「AI 与转写」抽屉，选择本地模型一键生成")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    Button {
-                        store.inspectorVisible = true
-                    } label: {
-                        Label("打开转写与 AI 工具", systemImage: "sparkles")
+            if let candidate = store.visiblePendingCandidates.first {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles.rectangle.stack")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(ThemePalette.accent)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("新转写候选已就绪（共 \(candidate.segmentsCount) 条字幕）")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text("原字幕已安全保留；采用后支持撤销恢复")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button("忽略") {
+                        store.dismissTranscriptionCandidate(runId: candidate.id)
+                    }
+                    .buttonStyle(.glass)
+                    .tint(nil)
+                    .controlSize(.small)
+
+                    Button("采用新字幕") {
+                        Task {
+                            await store.acceptTranscriptionCandidate(projectId: project.id, runId: candidate.id)
+                        }
                     }
                     .buttonStyle(.glassProminent)
+                    .tint(ThemePalette.accent)
+                    .controlSize(.small)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(24)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    ThemePalette.accent.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(ThemePalette.accent.opacity(0.24), lineWidth: 1)
+                )
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+            }
+
+            if store.segments.isEmpty {
+                if let task = activeProjectTask {
+                    VStack(spacing: 14) {
+                        HStack(spacing: 8) {
+                            if task.isPaused {
+                                Image(systemName: "pause.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.orange)
+                            } else {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text(task.typeTitle)
+                                .font(.headline)
+                            Text("\(Int(task.progress.rounded()))%")
+                                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                                .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
+                                .contentTransition(.numericText())
+                        }
+
+                        ProgressView(value: min(max(task.progress, 0), 100), total: 100)
+                            .progressViewStyle(.linear)
+                            .tint(task.isPaused ? .orange : ThemePalette.accent)
+                            .frame(maxWidth: 340)
+
+                        Text(task.message.isEmpty ? "正在后台执行流水线任务…" : task.message)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+
+                        HStack(spacing: 10) {
+                            if task.isPaused {
+                                Button {
+                                    Task { await store.resumeTask(task.id) }
+                                } label: {
+                                    Label("继续任务", systemImage: "play.fill")
+                                }
+                                .buttonStyle(.glassProminent)
+                                .tint(ThemePalette.accent)
+                                .controlSize(.small)
+                            } else {
+                                Button {
+                                    Task { await store.pauseTask(task.id) }
+                                } label: {
+                                    Label("暂停", systemImage: "pause.fill")
+                                }
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.small)
+                            }
+
+                            Button(role: .destructive) {
+                                Task { await store.cancelTask(task.id) }
+                            } label: {
+                                Label("终止任务", systemImage: "stop.fill")
+                            }
+                            .buttonStyle(.glass)
+                            .tint(nil)
+                            .controlSize(.small)
+                        }
+
+                        if let count = task.details?.generatedSegments, count > 0 {
+                            Text("已识别 \(count) 条草稿台词")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ThemePalette.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(ThemePalette.accent.opacity(0.11), in: Capsule())
+                        }
+
+                        if let latest = task.details?.latestSegment,
+                           let text = latest.text, !text.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(formatTimestamp(latest.start ?? 0)) · 最新识别")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Text(text)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: 360, alignment: .leading)
+                            .background(
+                                ThemePalette.surfaceInset(for: colorScheme),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(24)
+                } else if let failed = latestFailedProjectTask {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.orange)
+                        Text(failed.error ?? (failed.message.isEmpty ? "\(failed.typeTitle)未能完成" : failed.message))
+                            .font(.headline)
+                            .multilineTextAlignment(.center)
+                        if let suggestion = failed.suggestion, !suggestion.isEmpty {
+                            Text(suggestion)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 340)
+                        }
+                        Button {
+                            Task { await store.retryTask(failed, for: project) }
+                        } label: {
+                            Label("重试\(failed.typeTitle)", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(ThemePalette.accent)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(24)
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "text.bubble")
+                            .font(.system(size: 32, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("暂无字幕内容")
+                            .font(.headline)
+                        Text("可在右上角打开「AI 与转写」抽屉，选择本地模型一键生成")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button {
+                            store.inspectorVisible = true
+                        } label: {
+                            Label("打开转写与 AI 工具", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.glassProminent)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(24)
+                }
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -1358,13 +1681,38 @@ struct ProjectStudioView: View {
     }
 
     private func exportCard(format: String, title: String, detail: String, workflowTag: String, icon: String) -> some View {
-        ExportFormatCardView(
+        let isVideoCard = format == "mp4"
+        return ExportFormatCardView(
             format: format,
             title: title,
             detail: detail,
             workflowTag: workflowTag,
             icon: icon,
-            disabled: store.segments.isEmpty
+            disabled: store.segments.isEmpty,
+            renderTask: isVideoCard ? activeRenderTask : nil,
+            readyExportURL: isVideoCard ? store.hardsubExportURL(for: project) : nil,
+            onCancelRender: {
+                if let task = activeRenderTask {
+                    Task { await store.cancelTask(task.id) }
+                }
+            },
+            onPauseResumeRender: {
+                if let task = activeRenderTask {
+                    Task {
+                        if task.isPaused {
+                            await store.resumeTask(task.id)
+                        } else {
+                            await store.pauseTask(task.id)
+                        }
+                    }
+                }
+            },
+            onSaveReadyExport: {
+                store.saveHardsubVideo(for: project)
+            },
+            onRevealReadyExport: {
+                store.revealHardsubVideoInFinder(for: project)
+            }
         ) {
             Task {
                 await store.exportProject(project, format: format, bilingual: exportBilingual)
@@ -1382,6 +1730,12 @@ private struct ExportFormatCardView: View {
     let workflowTag: String
     let icon: String
     let disabled: Bool
+    var renderTask: TaskStatus? = nil
+    var readyExportURL: URL? = nil
+    var onCancelRender: (() -> Void)? = nil
+    var onPauseResumeRender: (() -> Void)? = nil
+    var onSaveReadyExport: (() -> Void)? = nil
+    var onRevealReadyExport: (() -> Void)? = nil
     let onExport: () -> Void
 
     @State private var isHovered = false
@@ -1396,6 +1750,15 @@ private struct ExportFormatCardView: View {
                     .background(ThemePalette.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 Spacer()
+
+                if format == "mp4" && readyExportURL != nil && renderTask == nil {
+                    Text("已生成成片")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 3.5)
+                        .background(Color.green.opacity(0.12), in: Capsule())
+                }
 
                 Text(".\(format.uppercased())")
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -1416,17 +1779,71 @@ private struct ExportFormatCardView: View {
 
             Divider().opacity(0.45)
 
-            HStack {
-                Text(workflowTag)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+            if let task = renderTask {
+                VStack(alignment: .leading, spacing: 8) {
+                    ProgressView(value: min(max(task.progress, 0), 100), total: 100)
+                        .progressViewStyle(.linear)
+                        .tint(task.isPaused ? .orange : ThemePalette.accent)
 
-                Spacer()
+                    HStack(spacing: 8) {
+                        Text(task.message.isEmpty ? "正在压制烧录成片…" : task.message)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(Int(task.progress.rounded()))%")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
+                        if let onPauseResumeRender {
+                            Button(task.isPaused ? "继续" : "暂停", action: onPauseResumeRender)
+                                .buttonStyle(.glass)
+                                .tint(task.isPaused ? ThemePalette.accent : nil)
+                                .controlSize(.small)
+                        }
+                        if let onCancelRender {
+                            Button("终止", role: .destructive, action: onCancelRender)
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            } else if format == "mp4" && readyExportURL != nil {
+                HStack(spacing: 8) {
+                    Button("重新压制", action: onExport)
+                        .buttonStyle(.glass)
+                        .tint(nil)
+                        .controlSize(.small)
+                        .disabled(disabled)
 
-                Button(format == "mp4" ? "导出烧录成片" : "导出 \(format.uppercased())", action: onExport)
-                    .buttonStyle(.glassProminent)
-                    .tint(ThemePalette.accent)
-                    .disabled(disabled)
+                    Spacer()
+
+                    if let onRevealReadyExport {
+                        Button("定位文件", action: onRevealReadyExport)
+                            .buttonStyle(.glass)
+                            .tint(nil)
+                            .controlSize(.small)
+                    }
+
+                    if let onSaveReadyExport {
+                        Button("另存成片…", action: onSaveReadyExport)
+                            .buttonStyle(.glassProminent)
+                            .tint(ThemePalette.accent)
+                    }
+                }
+            } else {
+                HStack {
+                    Text(workflowTag)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    Button(format == "mp4" ? "导出烧录成片" : "导出 \(format.uppercased())", action: onExport)
+                        .buttonStyle(.glassProminent)
+                        .tint(ThemePalette.accent)
+                        .disabled(disabled)
+                }
             }
         }
         .padding(18)

@@ -135,14 +135,23 @@ def _iter_mlx_whisper_segments(
 ) -> Iterator[SimpleNamespace]:
     try:
         if loaded_wav is not None and windows is not None:
-            samples, _duration = loaded_wav
+            samples, audio_duration = loaded_wav
             active_lang = lang
-            for win_start, win_end in windows:
+            total_windows = len(windows)
+            for idx, (win_start, win_end) in enumerate(windows, 1):
                 task_manager.checkpoint(task_id)
                 start_idx = max(0, int(round(win_start * 16_000)))
                 end_idx = min(len(samples), int(round(win_end * 16_000)))
                 if end_idx <= start_idx:
                     continue
+                if audio_duration > 0:
+                    ratio = min(1.0, max(0.0, win_start / audio_duration))
+                    task_manager.update_task(
+                        task_id,
+                        step="transcribing",
+                        progress=6.0 + ratio * 76.0,
+                        message=f"正在 GPU 转写第 {idx}/{total_windows} 语音段…",
+                    )
                 result = mlx_whisper_mod.transcribe(
                     samples[start_idx:end_idx],
                     path_or_hf_repo=model_path,

@@ -1,11 +1,16 @@
-// parakeet-coreml: transcribe one audio file with Parakeet TDT 0.6B v3 on Core ML.
+// parakeet-coreml: transcribe audio files with Parakeet TDT 0.6B v3 on Core ML.
 //
-// Command line and output are compatible with the backend's Core ML runner:
-//   parakeet-coreml --model <dir> --input <audio> --output-dir <dir>
-//                   --output-format json [--output-filename <name>]
-// stdout carries one JSON event per line ({"status":"progress","progress":N},
-// then {"status":"success","result":"<path>"}); the result file is FluidAudio's
-// ASRResult (text, duration, tokenTimings[].token/startTime/endTime).
+// Modes:
+//   1) Single-shot:
+//      parakeet-coreml --model <dir> --input <audio> --output-dir <dir>
+//                      --output-format json [--output-filename <name>]
+//   2) Warm daemon (--serve):
+//      parakeet-coreml --model <dir> --serve
+//      Emits {"status":"ready"} once loaded, then accepts newline-delimited JSON
+//      requests on stdin:
+//        {"id":"<reqId>","input":"<audio>","output_dir":"<dir>","output_filename":"transcription"}
+//      Emits {"id":"<reqId>","status":"progress","progress":N} and
+//      {"id":"<reqId>","status":"success","result":"<path>"} per request.
 //
 // The model directory is never handed to FluidAudio directly: on a failed load
 // FluidAudio deletes its model folder and re-downloads it. We give it a private
@@ -19,7 +24,7 @@ import CryptoKit
 import FluidAudio
 import Foundation
 
-let toolVersion = "1.0.0 (FluidAudio 0.9.1)"
+let toolVersion = "1.1.0 (FluidAudio 0.9.1)"
 let modelFolderName = "parakeet-tdt-0.6b-v3-coreml"
 let modelEntries = ["Preprocessor.mlmodelc", "Encoder.mlmodelc", "Decoder.mlmodelc", "JointDecision.mlmodelc"]
 let vocabularyNames = ["parakeet_vocab.json", "parakeet_v3_vocab.json"]
@@ -27,11 +32,12 @@ let vocabularyNames = ["parakeet_vocab.json", "parakeet_v3_vocab.json"]
 let usage = """
     OVERVIEW: Parakeet TDT 0.6B v3 Core ML transcription (FluidAudio)
 
-    USAGE: parakeet-coreml --model <model> --input <input> --output-dir <output-dir> --output-format <output-format> [--output-filename <output-filename>]
+    USAGE: parakeet-coreml --model <model> [--serve | --input <input> --output-dir <output-dir> --output-format <output-format> [--output-filename <output-filename>]]
 
     OPTIONS:
       -m, --model <model>     Path to the parakeet-tdt-0.6b-v3-coreml directory
       -i, --input <input>     Path to the input audio file
+      --serve                 Run as a persistent warm-model stdin/stdout JSON daemon
       --output-dir <output-dir>
                               Output directory for transcription results
       --output-format <output-format>
@@ -44,27 +50,37 @@ let usage = """
 
 struct Failure: Error { let message: String }
 
+private let emitLock = NSLock()
+
 func emit(_ event: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: event, options: [.sortedKeys]),
         let line = String(data: data, encoding: .utf8)
     else { return }
+    emitLock.lock()
     print(line)
     fflush(stdout)
+    emitLock.unlock()
 }
 
-func parseArguments(_ arguments: [String]) throws -> [String: String] {
+func parseArguments(_ arguments: [String]) throws -> (values: [String: String], flags: Set<String>) {
     var values: [String: String] = [:]
+    var flags: Set<String> = []
     var index = 0
     let aliases = ["-m": "--model", "-i": "--input"]
     while index < arguments.count {
         let key = aliases[arguments[index]] ?? arguments[index]
+        if key == "--serve" {
+            flags.insert("--serve")
+            index += 1
+            continue
+        }
         guard key.hasPrefix("--"), index + 1 < arguments.count else {
             throw Failure(message: "Unexpected argument: \(arguments[index])")
         }
         values[key] = arguments[index + 1]
         index += 2
     }
-    return values
+    return (values, flags)
 }
 
 func deterministicStageRoot(for source: URL) -> URL {
@@ -139,34 +155,30 @@ func stageModel(from source: URL) throws -> (root: URL, repo: URL) {
     return (root, repo)
 }
 
-func run() async throws {
-    let arguments = Array(CommandLine.arguments.dropFirst())
-    if arguments.contains("-h") || arguments.contains("--help") { print(usage); return }
-    if arguments.contains("--version") { print(toolVersion); return }
-
-    let options = try parseArguments(arguments)
-    guard let modelPath = options["--model"], let inputPath = options["--input"],
-        let outputPath = options["--output-dir"]
-    else { throw Failure(message: "--model, --input and --output-dir are required\n\n\(usage)") }
-    let formats = Set((options["--output-format"] ?? "json").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
-    guard formats.isSubset(of: ["json", "txt"]), !formats.isEmpty else {
-        throw Failure(message: "Unsupported --output-format: \(options["--output-format"] ?? "")")
-    }
-
+func transcribeOne(
+    models: AsrModels,
+    inputPath: String,
+    outputPath: String,
+    outputFilename: String?,
+    formats: Set<String>,
+    requestId: String?
+) async throws {
     let input = URL(fileURLWithPath: inputPath).standardizedFileURL
     guard FileManager.default.isReadableFile(atPath: input.path) else {
         throw Failure(message: "Input audio not readable")
     }
     let outputDirectory = URL(fileURLWithPath: outputPath).standardizedFileURL
     try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
-    let baseName = options["--output-filename"] ?? input.deletingPathExtension().lastPathComponent
+    let baseName = outputFilename ?? input.deletingPathExtension().lastPathComponent
 
-    // Never let FluidAudio's self-healing download reach the network.
-    ModelRegistry.baseURL = "http://127.0.0.1:9"
-    let staged = try stageModel(from: URL(fileURLWithPath: modelPath).resolvingSymlinksInPath())
+    func tagged(_ payload: [String: Any]) -> [String: Any] {
+        var copy = payload
+        if let requestId {
+            copy["id"] = requestId
+        }
+        return copy
+    }
 
-    emit(["status": "progress", "progress": 0, "message": "loading model"])
-    let models = try await AsrModels.load(from: staged.repo, version: .v3)
     let manager = AsrManager(config: .default)
     try await manager.initialize(models: models)
 
@@ -176,17 +188,22 @@ func run() async throws {
         do {
             for try await value in progress {
                 let percent = max(0, min(99, Int(value * 100)))
-                if percent != last { last = percent; emit(["status": "progress", "progress": percent]) }
+                if percent != last {
+                    last = percent
+                    emit(tagged(["status": "progress", "progress": percent]))
+                }
             }
         } catch {}
     }
+    defer { progressTask.cancel() }
+
     let result = try await manager.transcribe(input, source: .system)
     progressTask.cancel()
 
     var resultPath = outputDirectory.appendingPathComponent("\(baseName).json")
     if formats.contains("json") {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         try encoder.encode(result).write(to: resultPath, options: .atomic)
     }
     if formats.contains("txt") {
@@ -194,8 +211,94 @@ func run() async throws {
         try result.text.write(to: textPath, atomically: true, encoding: .utf8)
         if !formats.contains("json") { resultPath = textPath }
     }
-    emit(["status": "progress", "progress": 100])
-    emit(["status": "success", "result": resultPath.path])
+    emit(tagged(["status": "progress", "progress": 100]))
+    emit(tagged(["status": "success", "result": resultPath.path]))
+}
+
+func run() async throws {
+    let arguments = Array(CommandLine.arguments.dropFirst())
+    if arguments.contains("-h") || arguments.contains("--help") { print(usage); return }
+    if arguments.contains("--version") { print(toolVersion); return }
+
+    let parsed = try parseArguments(arguments)
+    let options = parsed.values
+    let serveMode = parsed.flags.contains("--serve")
+    guard let modelPath = options["--model"] else {
+        throw Failure(message: "--model is required\n\n\(usage)")
+    }
+
+    // Never let FluidAudio's self-healing download reach the network.
+    ModelRegistry.baseURL = "http://127.0.0.1:9"
+    let staged = try stageModel(from: URL(fileURLWithPath: modelPath).resolvingSymlinksInPath())
+
+    if !serveMode {
+        emit(["status": "progress", "progress": 0, "message": "loading model"])
+    }
+    let models = try await AsrModels.load(from: staged.repo, version: .v3)
+
+    if serveMode {
+        emit(["status": "ready"])
+        while let line = readLine(strippingNewline: true) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            if trimmed == "__QUIT__" { break }
+
+            var reqId: String? = nil
+            do {
+                guard let data = trimmed.data(using: .utf8),
+                      let req = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else {
+                    throw Failure(message: "Invalid JSON request")
+                }
+                reqId = req["id"] as? String
+                guard let inputPath = req["input"] as? String,
+                      let outputDir = req["output_dir"] as? String
+                else {
+                    throw Failure(message: "Missing input or output_dir")
+                }
+                let outputFilename = req["output_filename"] as? String
+                let rawFmt = (req["output_format"] as? String) ?? "json"
+                let formats = Set(rawFmt.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+                guard formats.isSubset(of: ["json", "txt"]), !formats.isEmpty else {
+                    throw Failure(message: "Unsupported output_format: \(rawFmt)")
+                }
+                try await transcribeOne(
+                    models: models,
+                    inputPath: inputPath,
+                    outputPath: outputDir,
+                    outputFilename: outputFilename,
+                    formats: formats,
+                    requestId: reqId
+                )
+            } catch let failure as Failure {
+                var evt: [String: Any] = ["status": "error", "message": failure.message]
+                if let reqId { evt["id"] = reqId }
+                emit(evt)
+            } catch {
+                var evt: [String: Any] = ["status": "error", "message": error.localizedDescription]
+                if let reqId { evt["id"] = reqId }
+                emit(evt)
+            }
+        }
+        return
+    }
+
+    guard let inputPath = options["--input"], let outputPath = options["--output-dir"] else {
+        throw Failure(message: "--model, --input and --output-dir are required\n\n\(usage)")
+    }
+    let formats = Set((options["--output-format"] ?? "json").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+    guard formats.isSubset(of: ["json", "txt"]), !formats.isEmpty else {
+        throw Failure(message: "Unsupported --output-format: \(options["--output-format"] ?? "")")
+    }
+
+    try await transcribeOne(
+        models: models,
+        inputPath: inputPath,
+        outputPath: outputPath,
+        outputFilename: options["--output-filename"],
+        formats: formats,
+        requestId: nil
+    )
 }
 
 do {

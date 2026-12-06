@@ -54,6 +54,7 @@ struct MainSplitView: View {
     @State private var geometryTracker = HeroGeometryTracker()
     @State private var heroPortal: HeroPortalState?
     @State private var heroTask: Task<Void, Never>?
+    @State private var isTaskHudCollapsed: Bool = false
 
     private var isImmersivePlayer: Bool {
         store.isPlayerFullscreen || store.isTheaterMode
@@ -132,19 +133,50 @@ struct MainSplitView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if let toast = store.toastMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(ThemePalette.accent)
-                    Text(toast)
-                        .font(.system(size: 13, weight: .medium))
+            VStack(spacing: 10) {
+                if let toast = store.toastMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(ThemePalette.accent)
+                        Text(toast)
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .glassEffect(.regular, in: .capsule)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .glassEffect(.regular, in: .capsule)
-                .padding(.bottom, 22)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+
+                if !isImmersivePlayer, let hudTask = store.prominentBannerTask {
+                    LiveTaskActivityHUD(
+                        task: hudTask,
+                        projectTitle: hudTask.projectId.isEmpty ? nil : store.projectTitle(for: hudTask.projectId),
+                        activeCount: store.activeTasksCount,
+                        isCollapsed: $isTaskHudCollapsed,
+                        isViewingTargetProject: !hudTask.projectId.isEmpty && store.activeProject?.id == hudTask.projectId,
+                        onOpenProject: { store.openTaskProject(hudTask) },
+                        onOpenTaskDrawer: {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                                store.inspectorTab = .tasks
+                                store.inspectorVisible = true
+                            }
+                        },
+                        onPause: { Task { await store.pauseTask(hudTask.id) } },
+                        onResume: { Task { await store.resumeTask(hudTask.id) } },
+                        onCancel: { Task { await store.cancelTask(hudTask.id) } },
+                        onRetry: {
+                            if let proj = store.projects.first(where: { $0.id == hudTask.projectId }) ?? store.activeProject {
+                                Task { await store.retryTask(hudTask, for: proj) }
+                            }
+                        },
+                        onDismiss: { store.dismissTaskBanner(hudTask.id) }
+                    )
+                    .id(hudTask.id)
+                    .padding(.horizontal, 20)
+                    .transition(.opacity)
+                }
             }
+            .padding(.bottom, 18)
         }
         .overlay {
             if store.isBusyOperation {
@@ -158,6 +190,7 @@ struct MainSplitView: View {
             }
         }
         .animation(.spring(response: 0.34, dampingFraction: 0.82), value: store.toastMessage)
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.prominentBannerTask?.id)
     }
 
     private func defaultCenterCardRect(in size: CGSize) -> CGRect {
@@ -345,6 +378,9 @@ struct MainSplitView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                if let primaryTask = store.currentPrimaryTask {
+                    toolbarTaskPill(for: primaryTask, isStudio: true)
+                }
                 appearanceToolbarButton
                 settingsToolbarButton
             }
@@ -387,10 +423,46 @@ struct MainSplitView: View {
             ToolbarSpacer(.flexible)
 
             ToolbarItemGroup(placement: .primaryAction) {
+                if let primaryTask = store.currentPrimaryTask {
+                    toolbarTaskPill(for: primaryTask, isStudio: false)
+                }
                 appearanceToolbarButton
                 settingsToolbarButton
             }
         }
+    }
+
+    @ViewBuilder
+    private func toolbarTaskPill(for task: TaskStatus, isStudio: Bool) -> some View {
+        Button {
+            if isStudio {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                    store.inspectorTab = .tasks
+                    store.inspectorVisible = true
+                }
+            } else {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    isTaskHudCollapsed = false
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if task.isPaused {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                } else {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(ThemePalette.accent)
+                }
+                Text("\(task.typeTitle) \(Int(task.progress.rounded()))%")
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
+            }
+            .padding(.horizontal, 6)
+        }
+        .help("查看或控制当前后台任务")
     }
 
     private var appearanceToolbarButton: some View {
@@ -412,5 +484,352 @@ struct MainSplitView: View {
             Image(systemName: "gearshape")
         }
         .help("应用与引擎设置")
+    }
+}
+
+private struct LiveTaskActivityHUD: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let task: TaskStatus
+    let projectTitle: String?
+    let activeCount: Int
+    @Binding var isCollapsed: Bool
+    let isViewingTargetProject: Bool
+    let onOpenProject: () -> Void
+    let onOpenTaskDrawer: () -> Void
+    let onPause: () -> Void
+    let onResume: () -> Void
+    let onCancel: () -> Void
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    private var accentColor: Color {
+        if task.isFailed { return .red }
+        if task.isPaused { return .orange }
+        return ThemePalette.accent
+    }
+
+    var body: some View {
+        let clampedProgress = min(max(task.progress, 0), 100)
+        let pctInt = Int(clampedProgress.rounded())
+
+        if isCollapsed && task.isActive {
+            HStack(spacing: 10) {
+                statusGlyph
+                Text(task.typeTitle)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text("\(pctInt)%")
+                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(accentColor)
+                    .contentTransition(.numericText())
+                ProgressView(value: clampedProgress, total: 100)
+                    .progressViewStyle(.linear)
+                    .tint(accentColor)
+                    .frame(width: 90)
+                if task.isPaused {
+                    Button(action: onResume) {
+                        hudPillLabel("继续", systemImage: "play.fill", foreground: .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(ThemePalette.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button(action: onPause) {
+                        hudPillLabel("暂停", systemImage: "pause.fill", foreground: .primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(ThemePalette.surfaceInset(for: colorScheme), in: Capsule())
+                            .overlay(Capsule().strokeBorder(ThemePalette.cardStroke(for: colorScheme), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button(action: onCancel) {
+                    hudPillLabel("终止", systemImage: "stop.fill", foreground: .red)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.red.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                Button {
+                    withAnimation(ThemePalette.Spring.snappy) { isCollapsed = false }
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("展开任务详情")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(ThemePalette.surface(for: colorScheme), in: Capsule())
+            .overlay(Capsule().strokeBorder(accentColor.opacity(0.32), lineWidth: 1))
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14), radius: 14, y: 5)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    statusGlyph
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 7) {
+                            Text(task.typeTitle)
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundStyle(.primary)
+
+                            if let projectTitle, !projectTitle.isEmpty {
+                                Text(projectTitle)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+
+                            if task.isPaused {
+                                Text("已暂停")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                            } else if task.isFailed {
+                                Text("失败")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.red)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.red.opacity(0.14), in: Capsule())
+                            }
+
+                            if activeCount > 1 {
+                                Button("共 \(activeCount) 项", action: onOpenTaskDrawer)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(ThemePalette.accent)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(ThemePalette.accent.opacity(0.12), in: Capsule())
+                                    .buttonStyle(.plain)
+                            }
+                        }
+
+                        if let detailText = statusDescription, !detailText.isEmpty {
+                            Text(detailText)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+
+                    Spacer(minLength: 10)
+
+                    if task.isActive {
+                        Text("\(pctInt)%")
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                            .foregroundStyle(accentColor)
+                    }
+
+                    HStack(spacing: 8) {
+                        if task.isPaused {
+                            Button(action: onResume) {
+                                hudPillLabel("继续", systemImage: "play.fill", foreground: .white)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5.5)
+                                    .background(ThemePalette.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(action: onCancel) {
+                                hudPillLabel("终止", systemImage: "stop.fill", foreground: .red)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5.5)
+                                    .background(Color.red.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        } else if task.isActive {
+                            Button(action: onPause) {
+                                hudPillLabel("暂停", systemImage: "pause.fill", foreground: .primary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5.5)
+                                    .background(ThemePalette.surfaceInset(for: colorScheme), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(ThemePalette.cardStroke(for: colorScheme), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(action: onCancel) {
+                                hudPillLabel("终止", systemImage: "stop.fill", foreground: .red)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5.5)
+                                    .background(Color.red.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        } else if task.isFailed {
+                            Button(action: onRetry) {
+                                hudPillLabel("重试", systemImage: "arrow.clockwise", foreground: .white)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5.5)
+                                    .background(ThemePalette.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(action: onDismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                                    .background(ThemePalette.surfaceInset(for: colorScheme), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("关闭错误提示")
+                        }
+
+                        if !isViewingTargetProject && !task.projectId.isEmpty {
+                            Button(action: onOpenProject) {
+                                Text("定位")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5.5)
+                                    .background(ThemePalette.surfaceInset(for: colorScheme), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(ThemePalette.cardStroke(for: colorScheme), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .help("打开对应项目工作台")
+                        }
+
+                        if task.isActive {
+                            Button {
+                                withAnimation(ThemePalette.Spring.snappy) { isCollapsed = true }
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                                    .background(ThemePalette.surfaceInset(for: colorScheme), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("收起为紧凑浮条")
+                        }
+                    }
+                }
+
+                if task.isActive {
+                    GeometryReader { trackGeo in
+                        let w = max(trackGeo.size.width, 1)
+                        let fillW = w * CGFloat(clampedProgress / 100.0)
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(ThemePalette.surfaceInset(for: colorScheme))
+                            Capsule()
+                                .fill(accentColor)
+                                .frame(width: max(fillW, clampedProgress > 0 ? 6 : 0))
+                                .animation(.easeOut(duration: 0.20), value: clampedProgress)
+                        }
+                    }
+                    .frame(height: 6)
+                }
+
+                let stages = task.displayPipelineStages
+                if !stages.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(Array(stages.enumerated()), id: \.element.id) { index, stage in
+                            if index > 0 {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(.quaternary)
+                            }
+                            HStack(spacing: 4) {
+                                Image(systemName: stageIcon(for: stage.status))
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(stage.label)
+                                    .font(.system(size: 11, weight: stage.status == "running" ? .semibold : .medium))
+                            }
+                            .foregroundStyle(stageColor(for: stage.status))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(stageBackground(for: stage.status), in: Capsule())
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: 720)
+            .background(ThemePalette.surface(for: colorScheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(accentColor.opacity(0.32), lineWidth: 1.1)
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.48 : 0.14), radius: 20, x: 0, y: 8)
+        }
+    }
+
+    private func hudPillLabel(_ title: String, systemImage: String, foreground: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.system(size: 10.5, weight: .bold))
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+        }
+        .foregroundStyle(foreground)
+    }
+
+    @ViewBuilder
+    private var statusGlyph: some View {
+        if task.isFailed {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(.red)
+        } else if task.isPaused {
+            Image(systemName: "pause.circle.fill")
+                .font(.system(size: 17))
+                .foregroundStyle(.orange)
+        } else {
+            ProgressView()
+                .controlSize(.small)
+                .tint(ThemePalette.accent)
+        }
+    }
+
+    private var statusDescription: String? {
+        if task.isFailed {
+            return task.error ?? (task.message.isEmpty ? "任务执行失败" : task.message)
+        }
+        return task.message.isEmpty ? "正在处理后台任务…" : task.message
+    }
+
+    private func stageIcon(for status: String) -> String {
+        switch status {
+        case "success": "checkmark.circle.fill"
+        case "running": "circle.inset.filled"
+        case "paused": "pause.circle.fill"
+        case "failed": "exclamationmark.circle.fill"
+        case "cancelled": "xmark.circle.fill"
+        default: "circle"
+        }
+    }
+
+    private func stageColor(for status: String) -> Color {
+        switch status {
+        case "success": .green
+        case "running": ThemePalette.accent
+        case "paused": .orange
+        case "failed", "cancelled": .red
+        default: .secondary
+        }
+    }
+
+    private func stageBackground(for status: String) -> Color {
+        switch status {
+        case "success": Color.green.opacity(0.12)
+        case "running": ThemePalette.accent.opacity(0.12)
+        case "paused": Color.orange.opacity(0.14)
+        case "failed", "cancelled": Color.red.opacity(0.12)
+        default: ThemePalette.surfaceInset(for: colorScheme)
+        }
     }
 }

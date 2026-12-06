@@ -2,9 +2,13 @@
 字幕工厂 - 视频下载、本地导入、音轨选择、音频提取与媒体文件访问路由
 """
 
+from collections import deque
+import inspect
 import os
 import shutil
+import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -15,13 +19,20 @@ from ...models.schemas import MediaSelectionUpdate
 from ...services.audio_extractor import extract_audio
 from ...services.audio_preview import generate_track_preview
 from ...services.distribution import require_youtube_feature
+from ...services.ffmpeg_encoding import (
+    probe_media_duration,
+    run_cancellable_ffmpeg,
+    select_h264_encoder_args,
+)
 from ...services.local_models import get_imported
 from ...services.playback_info import get_playback_info
+from ...services.runtime_diagnostics import resolve_ffmpeg_path
 from ...services.video_thumbnail import generate_video_thumbnail
 from .common import (
     IMAGE_EXTENSIONS,
     VIDEO_EXTENSIONS,
     _active_task_conflict,
+    _path_is_managed,
     _project_row,
     download_audio_source,
     download_video,
@@ -66,6 +77,17 @@ def start_download(project_id: str, url: str = Form(...)):
     return {"task_id": task_id, "message": "下载任务已创建"}
 
 
+def _supports_kwarg(fn: object, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
+
+
 def _do_download(
     task_id: str,
     project_id: str,
@@ -86,16 +108,66 @@ def _do_download(
     tm = get_task_manager()
     download_fn = facade_attr("download_video", download_video)
     remove_fn = facade_attr("remove_managed_download_file", remove_managed_download_file)
+
+    def _apply_early_metadata(meta: dict) -> None:
+        if preserve_metadata or not isinstance(meta, dict):
+            return
+        early_title = str(meta.get("title") or "").strip()
+        early_thumb = str(meta.get("thumbnail_url") or "").strip()
+        if not early_title and not early_thumb:
+            return
+        conn = get_db()
+        try:
+            existing_row = conn.execute(
+                "SELECT title, thumbnail_url FROM projects WHERE id=?",
+                (project_id,),
+            ).fetchone()
+            if not existing_row:
+                return
+            updates: list[str] = []
+            params: list = []
+            cur_title = str(existing_row["title"] or "").strip()
+            if early_title and (
+                not cur_title
+                or cur_title == "未命名项目"
+                or cur_title.startswith("YouTube - ")
+            ):
+                updates.append("title = ?")
+                params.append(early_title)
+            if early_thumb and not existing_row["thumbnail_url"]:
+                updates.append("thumbnail_url = ?")
+                params.append(early_thumb)
+            if not updates:
+                return
+            updates.append("updated_at = ?")
+            params.append(time.strftime("%Y-%m-%d %H:%M:%S"))
+            params.append(project_id)
+            conn.execute(
+                f"UPDATE projects SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        finally:
+            conn.close()
+
+    download_kwargs: dict = {
+        "ffmpeg_path": app_settings.get("ffmpeg_path"),
+        "download_dir": app_settings.get("download_directory"),
+        "quality": app_settings.get("download_quality") or "best",
+        "container": app_settings.get("download_container") or "mp4",
+        "progress_start": progress_start,
+        "progress_end": progress_end,
+    }
+    if _supports_kwarg(download_fn, "on_metadata"):
+        download_kwargs["on_metadata"] = _apply_early_metadata
+
     video_path = download_fn(
         task_id,
         url,
         project_id,
-        ffmpeg_path=app_settings.get("ffmpeg_path"),
-        download_dir=app_settings.get("download_directory"),
-        quality=app_settings.get("download_quality") or "best",
-        container=app_settings.get("download_container") or "mp4",
-        progress_start=progress_start,
-        progress_end=progress_end,
+        **download_kwargs,
     )
     tm.checkpoint(task_id)
 
@@ -535,7 +607,8 @@ def _do_extract_audio(
     tm = get_task_manager()
     db = get_db()
     selection = db.execute(
-        "SELECT audio_track_index,range_start,range_end FROM projects WHERE id=?", (project_id,)
+        "SELECT audio_track_index,range_start,range_end,audio_path FROM projects WHERE id=?",
+        (project_id,),
     ).fetchone()
     db.close()
     audio_path = extract_audio(
@@ -549,6 +622,8 @@ def _do_extract_audio(
         progress_end=progress_end,
     )
     tm.checkpoint(task_id)
+    if selection and selection["audio_path"] == audio_path:
+        return
 
     db = get_db()
     try:
@@ -563,6 +638,180 @@ def _do_extract_audio(
         raise
     finally:
         db.close()
+
+
+@router.post("/projects/{project_id}/ensure-playable-video")
+def ensure_playable_video(project_id: str):
+    """Convert incompatible video codecs/containers (e.g. VP9/WebM/MKV) to H.264/AAC MP4."""
+    import av
+
+    db = get_db()
+    row = db.execute("SELECT id, video_path FROM projects WHERE id=?", (project_id,)).fetchone()
+    if not row:
+        db.close()
+        raise HTTPException(404, "项目不存在")
+    video_path = row["video_path"]
+    if not video_path or not os.path.isfile(video_path):
+        db.close()
+        raise HTTPException(404, "视频文件不存在")
+    existing = db.execute(
+        "SELECT id FROM tasks WHERE project_id=? AND type='transcode_video' "
+        "AND status IN ('pending','running','paused') ORDER BY created_at DESC LIMIT 1",
+        (project_id,),
+    ).fetchone()
+    db.close()
+    if existing:
+        return {
+            "task_id": existing["id"],
+            "existing": True,
+            "already_playable": False,
+            "message": "正在转换兼容视频格式",
+        }
+
+    ext = Path(video_path).suffix.lower()
+    if ext in {".mp4", ".mov", ".m4v"}:
+        try:
+            with av.open(video_path) as container:
+                video_streams = list(container.streams.video)
+                if video_streams and all(
+                    (s.codec_context.name or "").lower() in {"h264", "hevc"}
+                    for s in video_streams
+                ):
+                    return {
+                        "already_playable": True,
+                        "video_path": video_path,
+                        "message": "视频已是原生兼容格式",
+                    }
+        except Exception:
+            pass
+
+    tm = get_task_manager()
+    task_id = tm.create_task(project_id, "transcode_video", resource_class="io", max_attempts=1)
+    tm.run_background(
+        task_id,
+        facade_attr("_do_transcode_playable_video", _do_transcode_playable_video),
+        project_id,
+    )
+    return {
+        "task_id": task_id,
+        "already_playable": False,
+        "message": "正在转换为原生可播放 MP4 格式",
+    }
+
+
+def _do_transcode_playable_video(task_id: str, project_id: str):
+    tm = get_task_manager()
+    tm.update_task(
+        task_id,
+        step="transcoding",
+        progress=2,
+        message="正在准备硬件加速视频转码...",
+    )
+    row = _project_row(project_id)
+    if not row or not row["video_path"] or not os.path.isfile(row["video_path"]):
+        raise RuntimeError("未找到需要转换的视频文件")
+
+    source_path = Path(row["video_path"])
+    try:
+        app_settings = get_app_settings()
+    except Exception:
+        app_settings = {}
+    ffmpeg = resolve_ffmpeg_path(app_settings.get("ffmpeg_path"))
+    if ffmpeg is None:
+        raise RuntimeError("缺少可用的 FFmpeg，无法转换视频格式")
+
+    total_duration = probe_media_duration(source_path)
+
+    encoder_args, encoder_name = select_h264_encoder_args(ffmpeg.path)
+    stem = source_path.stem
+    if "-h264-" in stem:
+        stem = stem.split("-h264-", 1)[0]
+    output_path = source_path.with_name(f"{stem}-h264-{uuid.uuid4().hex[:8]}.mp4")
+    tmp_path = source_path.with_name(f".transcode-{task_id}.mp4")
+    tmp_path.unlink(missing_ok=True)
+
+    cmd = [
+        str(ffmpeg.path),
+        "-loglevel",
+        "error",
+        "-i",
+        str(source_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        *encoder_args,
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-movflags",
+        "+faststart",
+        "-y",
+        str(tmp_path),
+    ]
+    tm.add_log(
+        task_id,
+        "info",
+        "transcoding",
+        "开始转换为原生可播放 MP4 格式",
+        detail=f"源文件: {source_path.name}, 编码器: {encoder_name}",
+    )
+
+    try:
+        result = run_cancellable_ffmpeg(
+            task_id,
+            cmd,
+            total_duration=total_duration,
+            step="transcoding",
+            message_prefix="正在硬件加速转换兼容视频",
+            progress_start=4.0,
+            progress_end=96.0,
+            tm=tm,
+        )
+        tm.checkpoint(task_id)
+        if result.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
+            tail = (result.stderr or "").strip().splitlines()[-8:]
+            raise RuntimeError(f"转换兼容视频失败: {' | '.join(tail)}")
+        os.replace(tmp_path, output_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        output_path.unlink(missing_ok=True)
+        raise
+
+    db = get_db()
+    try:
+        db.execute(
+            "UPDATE projects SET video_path = ?, updated_at = ? WHERE id = ?",
+            (str(output_path), time.strftime("%Y-%m-%d %H:%M:%S"), project_id),
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        output_path.unlink(missing_ok=True)
+        raise
+    finally:
+        db.close()
+
+    if source_path != output_path and _path_is_managed(source_path):
+        try:
+            source_path.unlink(missing_ok=True)
+        except OSError:
+            get_logger().warning("[Transcode] 清理旧不兼容视频失败 (%s)", source_path.name)
+
+    tm.update_task(
+        task_id,
+        step="transcode_done",
+        progress=100,
+        message="已转换为原生可播放 MP4 格式",
+        details={
+            "video_path": str(output_path),
+            "encoder": encoder_name,
+            "source_video_path": str(source_path),
+        },
+    )
 
 
 @router.get("/projects/{project_id}/video")

@@ -27,8 +27,11 @@ def _run_process(task_id: str, command: list[str], duration: float) -> None:
     tm = facade_attr("task_manager", task_manager)
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as error_log:
         process = subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=error_log, text=True
+            command, stdout=subprocess.DEVNULL, stderr=error_log, text=True,
+            start_new_session=True,
         )
+        if hasattr(tm, "register_process"):
+            tm.register_process(task_id, process)
         stopped = False
         try:
             while process.poll() is None:
@@ -50,7 +53,7 @@ def _run_process(task_id: str, command: list[str], duration: float) -> None:
                 if stopped:
                     os.kill(process.pid, signal.SIGCONT)
                     stopped = False
-                time.sleep(0.2)
+                time.sleep(0.1)
             if process.returncode:
                 error_log.seek(0)
                 stderr = error_log.read()[-1000:]
@@ -60,6 +63,8 @@ def _run_process(task_id: str, command: list[str], duration: float) -> None:
                     details={"ffmpeg_tail": stderr},
                 )
         finally:
+            if hasattr(tm, "unregister_process"):
+                tm.unregister_process(task_id, process)
             if process.poll() is None:
                 process.kill()
 

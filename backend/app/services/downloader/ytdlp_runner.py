@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -34,6 +35,7 @@ from .media_probe import (
 )
 
 logger = logging.getLogger("app.services.downloader")
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
 
 _YOUTUBE_HOSTS = {
     "youtube.com",
@@ -49,6 +51,7 @@ _PLAYBACK_QUERY_KEYS = {"t", "start", "time_continue", "begin", "end"}
 # Retry with alternate clients that do not need a GVS PO token instead of
 # failing on intermittent HTTP 403, while never reading browser cookies.
 _MEDIA_RETRY_CLIENTS = ("web_embedded", "mweb")
+_INCOMPATIBLE_MP4_VIDEO_CODECS = {"vp9", "vp8", "theora", "mpeg2video", "wmv3"}
 _T = TypeVar("_T")
 
 
@@ -120,6 +123,37 @@ def _with_player_client(options: dict, client: str) -> dict:
     return retried
 
 
+class _CapturingYtDlpLogger:
+    """Capture yt-dlp warnings/errors per attempt while preserving logger output."""
+
+    def __init__(self, *, quiet: bool = False) -> None:
+        self.quiet = quiet
+        self.warnings: list[str] = []
+        self.errors: list[str] = []
+
+    def debug(self, msg: Any) -> None:
+        text = str(msg)
+        if not self.quiet and not text.startswith("[debug]"):
+            logger.info(text)
+
+    def info(self, msg: Any) -> None:
+        if not self.quiet:
+            logger.info(str(msg))
+
+    def warning(self, msg: Any) -> None:
+        text = str(msg)
+        if len(self.warnings) < 50:
+            self.warnings.append(text)
+        if not self.quiet:
+            logger.warning(text)
+
+    def error(self, msg: Any) -> None:
+        text = str(msg)
+        if len(self.errors) < 50:
+            self.errors.append(text)
+        logger.error(text)
+
+
 def _execute_youtube_operation(
     *,
     task_id: str,
@@ -145,9 +179,13 @@ def _execute_youtube_operation(
         attempts.append({"mode": f"player_client={client}", "authenticated": False})
 
     last_error: DownloadServiceError | None = None
+    challenge_failed_seen = False
     for index, attempt_options in enumerate(candidate_options):
+        capture_logger = _CapturingYtDlpLogger(quiet=bool(attempt_options.get("quiet")))
+        run_options = dict(attempt_options)
+        run_options.setdefault("logger", capture_logger)
         try:
-            with ydl_mod.YoutubeDL(attempt_options) as ydl:
+            with ydl_mod.YoutubeDL(run_options) as ydl:
                 info = ydl.extract_info(normalized_url, download=download)
                 tm.checkpoint(task_id)
                 result = resolve_result(info, ydl)
@@ -163,7 +201,16 @@ def _execute_youtube_operation(
         except TaskCancelled:
             raise
         except Exception as exc:
-            classified = _classify_download_error(exc, authenticated=False, stage=stage)
+            classified = _classify_download_error(
+                exc,
+                authenticated=False,
+                stage=stage,
+                warnings=capture_logger.warnings,
+            )
+            if classified.error_code == "JS_CHALLENGE_FAILED" or classified.details.get(
+                "js_challenge_failed"
+            ):
+                challenge_failed_seen = True
             last_error = classified
             if classified.error_code not in {"MEDIA_ACCESS_DENIED", "PO_TOKEN_REQUIRED"}:
                 break
@@ -171,6 +218,21 @@ def _execute_youtube_operation(
                 time_mod.sleep(min(4, index + 1))
     if last_error is None:  # pragma: no cover - the loop always runs once
         raise RuntimeError("YouTube operation produced no result or error")
+    if challenge_failed_seen and last_error.error_code in {
+        "MEDIA_ACCESS_DENIED",
+        "FORMAT_UNAVAILABLE",
+    }:
+        last_error = DownloadServiceError(
+            "YouTube 播放器挑战求解失败，无法提取音视频流",
+            "JS_CHALLENGE_FAILED",
+            actions=["retry"],
+            suggestion="YouTube 播放器脚本已更新导致内置 yt-dlp / EJS 组件求解失败；请更新 App 或升级内置 yt-dlp 与 yt-dlp-ejs 后重试（切换容器或画质无法解决）",
+            details={
+                **last_error.details,
+                "js_challenge_failed": True,
+                "underlying_error_code": last_error.error_code,
+            },
+        )
     last_error.details["attempts"] = attempts[: index + 1]
     raise last_error
 
@@ -222,13 +284,37 @@ def _download_options(
     container: str = "mp4",
     progress_start: float = 10,
     progress_end: float = 95,
+    on_metadata: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict:
     tm = _facade("task_manager", task_manager)
     highest_progress = progress_start
+    metadata_notified = False
 
     def progress_hook(data: dict):
-        nonlocal highest_progress
+        nonlocal highest_progress, metadata_notified
         tm.wait_if_paused(task_id)
+        if on_metadata and not metadata_notified:
+            info_dict = data.get("info_dict")
+            if isinstance(info_dict, dict):
+                raw_title = str(info_dict.get("title") or "").strip()
+                raw_thumb = info_dict.get("thumbnail")
+                thumb_url = (
+                    raw_thumb
+                    if isinstance(raw_thumb, str)
+                    and raw_thumb.startswith(("http://", "https://"))
+                    else None
+                )
+                if raw_title or thumb_url:
+                    metadata_notified = True
+                    try:
+                        on_metadata(
+                            {
+                                "title": raw_title or None,
+                                "thumbnail_url": thumb_url,
+                            }
+                        )
+                    except Exception:
+                        logger.debug("[Download] 早期元数据回调失败", exc_info=True)
         status = data.get("status")
         if status == "downloading":
             downloaded = float(data.get("downloaded_bytes") or 0)
@@ -276,6 +362,7 @@ def _download_options(
         "quiet": quiet,
         "no_warnings": quiet,
         "progress_hooks": [] if quiet else [progress_hook],
+        "postprocessor_hooks": [] if quiet else [lambda _d: tm.wait_if_paused(task_id)],
         "retries": 3,
         "fragment_retries": 5,
         "extractor_retries": 3,
@@ -296,6 +383,8 @@ def _download_options(
         ],
         "extractor_args": {"youtube": {"player_client": ["web_embedded", "default"]}},
     }
+    if container == "mp4":
+        options["format_sort"] = ["vcodec:h264", "acodec:aac", "ext:mp4:m4a"]
     if thumbnail_template:
         options["writethumbnail"] = True
         options["outtmpl"] = {
@@ -333,6 +422,118 @@ def _download_options(
     return options
 
 
+def _ensure_mp4_avfoundation_playable(
+    video_path: Path,
+    *,
+    ffmpeg_path: Path,
+    ffprobe_path: Path,
+    validation: dict[str, Any],
+    task_id: str,
+    progress_end: float = 95,
+) -> dict[str, Any]:
+    """Transcode MP4 video codecs unsupported by AVFoundation (e.g. VP9) to H.264/AAC."""
+    container = str(validation.get("container") or "").lower()
+    video_codec = str(validation.get("video_codec") or "").lower()
+    if container != "mp4" or video_codec not in _INCOMPATIBLE_MP4_VIDEO_CODECS:
+        return validation
+    if not ffmpeg_path.is_file():
+        return validation
+
+    tm = _facade("task_manager", task_manager)
+    probe_fn = _facade("_probe_media", _probe_media)
+    from ..ffmpeg_encoding import (
+        probe_media_duration,
+        run_cancellable_ffmpeg,
+        select_h264_encoder_args,
+    )
+
+    remux_start = max(10.0, progress_end - 8)
+    tm.checkpoint(task_id)
+    tm.update_task(
+        task_id,
+        step="remuxing",
+        progress=remux_start,
+        message="正在转换为 macOS 原生可播放编码...",
+    )
+    encoder_args, encoder_name = select_h264_encoder_args(ffmpeg_path)
+    playable_tmp = video_path.with_name(f"{video_path.stem}.playable.mp4")
+    playable_tmp.unlink(missing_ok=True)
+    command = [
+        str(ffmpeg_path),
+        "-i",
+        str(video_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        *encoder_args,
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-movflags",
+        "+faststart",
+        "-y",
+        str(playable_tmp),
+    ]
+    try:
+        if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=3600,
+                check=False,
+            )
+        else:
+            duration = float(validation.get("duration") or 0) or probe_media_duration(
+                video_path, ffprobe_path
+            )
+            completed = run_cancellable_ffmpeg(
+                task_id,
+                command,
+                total_duration=duration,
+                step="remuxing",
+                message_prefix="正在转换为 macOS 原生可播放编码",
+                progress_start=remux_start,
+                progress_end=progress_end,
+                timeout=3600,
+                tm=tm,
+            )
+        if (
+            completed.returncode != 0
+            or not playable_tmp.is_file()
+            or playable_tmp.stat().st_size <= 0
+        ):
+            raise DownloadServiceError(
+                "转换 macOS 原生可播放编码失败",
+                "MERGE_FAILED",
+                actions=["retry"],
+                suggestion="请检查 FFmpeg 与磁盘空间后重试",
+                details={
+                    "failure_stage": "avfoundation_transcode",
+                    "source_codec": video_codec,
+                    "encoder": encoder_name,
+                    "stderr_tail": (completed.stderr or "")[-400:],
+                },
+            )
+        os.replace(playable_tmp, video_path)
+        updated = probe_fn(
+            video_path,
+            ffprobe_path=ffprobe_path,
+            expected_container="mp4",
+            expected_duration=float(validation.get("duration") or 0),
+            require_video=True,
+        )
+        updated["transcoded_from"] = video_codec
+        updated["transcoded_encoder"] = encoder_name
+        return updated
+    finally:
+        playable_tmp.unlink(missing_ok=True)
+
+
 def download_video(
     task_id: str,
     url: str,
@@ -343,6 +544,7 @@ def download_video(
     container: str = "mp4",
     progress_start: float = 10,
     progress_end: float = 95,
+    on_metadata: Callable[[dict[str, Any]], None] | None = None,
 ) -> str:
     tm = _facade("task_manager", task_manager)
     ffmpeg_resolver = _facade("resolve_ffmpeg_path", resolve_ffmpeg_path)
@@ -389,6 +591,7 @@ def download_video(
         container=container,
         progress_start=progress_start,
         progress_end=progress_end,
+        on_metadata=on_metadata,
     )
 
     promoted_paths: list[Path] = []
@@ -417,6 +620,17 @@ def download_video(
             expected_container=container,
             expected_duration=float(info.get("duration") or 0),
             require_video=True,
+        )
+        validation = _facade(
+            "_ensure_mp4_avfoundation_playable",
+            _ensure_mp4_avfoundation_playable,
+        )(
+            video_candidate,
+            ffmpeg_path=ffmpeg.path,
+            ffprobe_path=ffprobe.path,
+            validation=validation,
+            task_id=task_id,
+            progress_end=progress_end,
         )
         unique = uuid.uuid4().hex[:8]
         final_video = _promote_candidate(

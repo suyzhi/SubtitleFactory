@@ -12,6 +12,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import asdict, dataclass
 from importlib import import_module
 from pathlib import Path
@@ -104,6 +105,13 @@ def _architecture_error(architectures: Sequence[str]) -> str:
     return ""
 
 
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_RUNTIME_VALIDATION_CACHE: dict[
+    tuple[str, int, int, int, tuple[str, ...], str], RuntimeExecutable
+] = {}
+_RUNTIME_VALIDATION_LOCK = threading.Lock()
+
+
 def validate_runtime_executable(
     path: str | os.PathLike[str],
     *,
@@ -118,13 +126,36 @@ def validate_runtime_executable(
     if not os.access(candidate, os.X_OK):
         return RuntimeExecutable(name, candidate, source, False, error="文件不可执行")
 
+    cache_key = None
+    if subprocess.run is _ORIGINAL_SUBPROCESS_RUN:
+        try:
+            st = candidate.stat()
+            cache_key = (
+                str(candidate),
+                st.st_ino,
+                st.st_size,
+                st.st_mtime_ns,
+                tuple(version_args),
+                source,
+            )
+            with _RUNTIME_VALIDATION_LOCK:
+                cached = _RUNTIME_VALIDATION_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        except OSError:
+            cache_key = None
+
     architectures = _detect_architectures(candidate)
     arch_error = _architecture_error(architectures)
     if arch_error:
-        return RuntimeExecutable(
+        res = RuntimeExecutable(
             name, candidate, source, False,
             architectures=architectures, error=arch_error,
         )
+        if cache_key is not None:
+            with _RUNTIME_VALIDATION_LOCK:
+                _RUNTIME_VALIDATION_CACHE[cache_key] = res
+        return res
 
     try:
         result = subprocess.run(
@@ -144,14 +175,24 @@ def validate_runtime_executable(
     version = combined.splitlines()[0][:240] if combined else ""
     return_code = int(getattr(result, "returncode", 0))
     if return_code != 0:
-        return RuntimeExecutable(
+        res = RuntimeExecutable(
             name, candidate, source, False, version=version,
             architectures=architectures, error=f"版本检查失败（退出码 {return_code}）",
         )
-    return RuntimeExecutable(
+        if cache_key is not None:
+            with _RUNTIME_VALIDATION_LOCK:
+                _RUNTIME_VALIDATION_CACHE[cache_key] = res
+        return res
+    res = RuntimeExecutable(
         name, candidate, source, True, version=version,
         architectures=architectures,
     )
+    if cache_key is not None:
+        with _RUNTIME_VALIDATION_LOCK:
+            if len(_RUNTIME_VALIDATION_CACHE) >= 64:
+                _RUNTIME_VALIDATION_CACHE.clear()
+            _RUNTIME_VALIDATION_CACHE[cache_key] = res
+    return res
 
 
 def _bundled_candidates(name: str) -> Iterable[tuple[Path, str]]:

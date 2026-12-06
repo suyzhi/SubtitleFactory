@@ -176,24 +176,25 @@ def _publish_postprocessed_segments(
         ).fetchone()
         needs_review = existing is not None
         if not needs_review:
-            for seg_index, seg in enumerate(processed):
-                if seg_index % 20 == 0:
-                    task_manager.checkpoint(task_id)
-                db_writer.execute(
-                    """INSERT INTO segments
-                       (id,project_id,idx,start,end,raw_text,clean_text,is_draft,source_stage,transcription_run_id)
-                       VALUES (?,?,?,?,?,?,?,0,'postprocessed',?)""",
-                    (
-                        str(uuid.uuid4()),
-                        project_id,
-                        seg["index"],
-                        seg["start"],
-                        seg["end"],
-                        seg["text"],
-                        seg["text"],
-                        run_id,
-                    ),
+            rows_to_insert = [
+                (
+                    str(uuid.uuid4()),
+                    project_id,
+                    seg["index"],
+                    seg["start"],
+                    seg["end"],
+                    seg["text"],
+                    seg["text"],
+                    run_id,
                 )
+                for seg in processed
+            ]
+            db_writer.executemany(
+                """INSERT INTO segments
+                   (id,project_id,idx,start,end,raw_text,clean_text,is_draft,source_stage,transcription_run_id)
+                   VALUES (?,?,?,?,?,?,?,0,'postprocessed',?)""",
+                rows_to_insert,
+            )
             db_writer.execute(
                 "UPDATE projects SET edit_revision=COALESCE(edit_revision,0)+1, updated_at=datetime('now','localtime') WHERE id=?",
                 (project_id,),

@@ -72,6 +72,74 @@ class DownloadQualityTests(unittest.TestCase):
             "OUTPUT_PERMISSION_DENIED",
         )
 
+    def test_error_classifier_distinguishes_js_challenge_and_image_only_from_format_unavailable(self):
+        js_failure = downloader._classify_download_error(
+            Exception("ERROR: [youtube] id: Requested format is not available"),
+            warnings=[
+                "WARNING: [youtube] id: n challenge solving failed: Some formats may be missing."
+            ],
+        )
+        self.assertEqual(js_failure.error_code, "JS_CHALLENGE_FAILED")
+        self.assertNotEqual(js_failure.error_code, "FORMAT_UNAVAILABLE")
+        self.assertTrue(js_failure.details.get("js_challenge_failed"))
+
+        image_only = downloader._classify_download_error(
+            Exception("ERROR: [youtube] id: Requested format is not available"),
+            warnings=["WARNING: Only images are available for download"],
+        )
+        self.assertEqual(image_only.error_code, "MEDIA_ACCESS_DENIED")
+        self.assertTrue(image_only.details.get("only_images_available"))
+
+    def test_js_challenge_warning_across_retry_surfaces_js_challenge_failed(self):
+        attempts_seen = []
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+                attempts_seen.append(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def extract_info(self, _url, download):
+                self.options["logger"].warning(
+                    "WARNING: [youtube] 9YoS1wuMjZY: n challenge solving failed: Some formats may be missing."
+                )
+                if len(attempts_seen) == 1:
+                    raise downloader.yt_dlp.utils.DownloadError(
+                        "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+                    )
+                raise downloader.yt_dlp.utils.DownloadError(
+                    "ERROR: [youtube] 9YoS1wuMjZY: Requested format is not available. Use --list-formats for a list of available formats"
+                )
+
+        with tempfile.TemporaryDirectory() as folder:
+            with (
+                patch.object(downloader.yt_dlp, "YoutubeDL", FakeYoutubeDL),
+                patch.object(
+                    downloader,
+                    "resolve_ffmpeg_path",
+                    return_value=SimpleNamespace(path=Path("/app/bin/ffmpeg"), source="bundled"),
+                ),
+                patch.object(downloader.task_manager, "update_task"),
+                patch.object(downloader.task_manager, "checkpoint"),
+                patch.object(downloader.time, "sleep"),
+            ):
+                with self.assertRaises(downloader.DownloadServiceError) as raised:
+                    downloader.download_video(
+                        "task-id",
+                        "https://www.youtube.com/watch?v=9YoS1wuMjZY",
+                        "project-id",
+                        download_dir=folder,
+                    )
+
+        self.assertEqual(raised.exception.error_code, "JS_CHALLENGE_FAILED")
+        self.assertTrue(raised.exception.details.get("js_challenge_failed"))
+        self.assertEqual(len(raised.exception.details["attempts"]), 2)
+
     def test_members_only_metadata_fails_without_reading_browser_credentials(self):
         captured_options = []
 
@@ -345,6 +413,14 @@ class DownloadQualityTests(unittest.TestCase):
         self.assertEqual(captured_clients[1], ["web_embedded"])
 
     def test_quality_limit_and_container_settings_change_yt_dlp_options(self):
+        mp4 = downloader._download_options(
+            "task-id", "/tmp/%(title)s.%(ext)s", container="mp4",
+        )
+        self.assertEqual(
+            mp4["format_sort"],
+            ["vcodec:h264", "acodec:aac", "ext:mp4:m4a"],
+        )
+
         limited = downloader._download_options(
             "task-id", "/tmp/%(title)s.%(ext)s",
             quality="1080p", container="mkv",
@@ -353,6 +429,7 @@ class DownloadQualityTests(unittest.TestCase):
         self.assertEqual(limited["merge_output_format"], "mkv")
         self.assertEqual(limited["final_ext"], "mkv")
         self.assertEqual(limited["postprocessors"][0]["preferedformat"], "mkv")
+        self.assertNotIn("format_sort", limited)
 
         webm = downloader._download_options(
             "task-id", "/tmp/%(title)s.%(ext)s",
@@ -361,6 +438,7 @@ class DownloadQualityTests(unittest.TestCase):
         self.assertIn("bestvideo[ext=webm][height<=720]", webm["format"])
         self.assertIn("bestaudio[ext=webm]", webm["format"])
         self.assertEqual(webm["merge_output_format"], "webm")
+        self.assertNotIn("format_sort", webm)
 
     def test_progress_never_moves_backwards_between_video_and_audio_streams(self):
         options = downloader._download_options(
@@ -669,6 +747,143 @@ class ProjectThumbnailPersistenceTests(unittest.TestCase):
                 conn.close()
                 self.assertEqual(row["video_path"], str(old_video))
                 self.assertEqual(row["thumbnail_path"], str(old_thumbnail))
+
+    def test_ensure_mp4_avfoundation_playable_transcodes_vp9(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ffmpeg_bin = root / "ffmpeg"
+            ffprobe_bin = root / "ffprobe"
+            ffmpeg_bin.write_bytes(b"fake-ffmpeg")
+            ffprobe_bin.write_bytes(b"fake-ffprobe")
+            video = root / "sample.mp4"
+            video.write_bytes(b"vp9-bytes")
+
+            def fake_run(cmd, **_kwargs):
+                out_file = Path(cmd[-1])
+                out_file.write_bytes(b"h264-bytes")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with (
+                patch("app.services.ffmpeg_encoding.select_h264_encoder_args", return_value=(["-c:v", "h264_videotoolbox"], "h264_videotoolbox")),
+                patch("app.services.downloader.ytdlp_runner.subprocess.run", side_effect=fake_run) as run_mock,
+                patch.object(
+                    downloader,
+                    "_probe_media",
+                    return_value={
+                        "duration": 12.0,
+                        "container": "mp4",
+                        "format_name": "mp4",
+                        "video_codec": "h264",
+                        "audio_codec": "aac",
+                        "file_size": 10,
+                    },
+                ),
+                patch.object(downloader.task_manager, "update_task"),
+                patch.object(downloader.task_manager, "checkpoint"),
+            ):
+                updated = downloader._ensure_mp4_avfoundation_playable(
+                    video,
+                    ffmpeg_path=ffmpeg_bin,
+                    ffprobe_path=ffprobe_bin,
+                    validation={
+                        "duration": 12.0,
+                        "container": "mp4",
+                        "format_name": "mp4",
+                        "video_codec": "vp9",
+                        "audio_codec": "opus",
+                        "file_size": 9,
+                    },
+                    task_id="task-vp9",
+                )
+
+            self.assertEqual(run_mock.call_count, 1)
+            self.assertEqual(updated["video_codec"], "h264")
+            self.assertEqual(updated["transcoded_from"], "vp9")
+            self.assertEqual(video.read_bytes(), b"h264-bytes")
+
+    def test_ensure_playable_video_endpoint_and_worker_updates_project_video_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            db_path = root / "projects.db"
+            proj_dir = root / "downloads" / "project-id"
+            proj_dir.mkdir(parents=True)
+            old_video = proj_dir / "video-vp9.mp4"
+            old_video.write_bytes(b"vp9-data")
+            ffmpeg_bin = root / "ffmpeg"
+            ffmpeg_bin.write_bytes(b"fake-ffmpeg")
+            now = time.strftime("%Y-%m-%d %H:%M:%S")
+
+            class FakeAvStream:
+                def __init__(self, codec_name):
+                    self.codec_context = SimpleNamespace(name=codec_name)
+
+            class FakeAvContainer:
+                def __init__(self, codec_name):
+                    self.duration = 5_000_000
+                    self.streams = SimpleNamespace(video=[FakeAvStream(codec_name)])
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+            class FakeProc:
+                def __init__(self, cmd):
+                    self.stdout = iter(["out_time_us=2500000\n", "out_time_us=5000000\n"])
+                    self._out = Path(cmd[-1])
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    self._out.write_bytes(b"h264-mp4-data")
+                    return 0
+
+            with patch.object(database, "DB_PATH", db_path):
+                database.init_db()
+                conn = database.get_db()
+                conn.execute(
+                    """INSERT INTO projects
+                       (id,title,source_type,source_url,video_path,language,target_language,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    ("project-id", "VP9 Demo", "youtube", "https://youtube.com/watch?v=9YoS1wuMjZY",
+                     str(old_video), "auto", "zh", now, now),
+                )
+                conn.commit()
+                conn.close()
+
+                submitted = []
+                with (
+                    patch("av.open", return_value=FakeAvContainer("vp9")),
+                    patch.object(projects.task_manager, "run_background", side_effect=lambda tid, fn, *args: submitted.append((tid, fn, args))),
+                ):
+                    resp = projects.ensure_playable_video("project-id")
+                self.assertFalse(resp["already_playable"])
+                self.assertEqual(len(submitted), 1)
+                task_id = resp["task_id"]
+
+                with (
+                    patch("av.open", return_value=FakeAvContainer("vp9")),
+                    patch("app.api.projects.media.resolve_ffmpeg_path", return_value=SimpleNamespace(path=ffmpeg_bin, source="bundled")),
+                    patch("app.api.projects.media.select_h264_encoder_args", return_value=(["-c:v", "h264_videotoolbox"], "h264_videotoolbox")),
+                    patch("app.api.projects.media.subprocess.Popen", side_effect=lambda cmd, **_kw: FakeProc(cmd)),
+                    patch.object(projects, "get_app_settings", return_value={"download_directory": str(root / "downloads")}),
+                ):
+                    projects._do_transcode_playable_video(task_id, "project-id")
+                    projects.task_manager.update_task(task_id, status="success")
+
+                conn = database.get_db()
+                updated_row = conn.execute("SELECT video_path FROM projects WHERE id='project-id'").fetchone()
+                conn.close()
+                new_path = Path(updated_row["video_path"])
+                self.assertTrue(new_path.is_file())
+                self.assertIn("-h264-", new_path.name)
+                self.assertFalse(old_video.exists())
+
+                with patch("av.open", return_value=FakeAvContainer("h264")):
+                    second_resp = projects.ensure_playable_video("project-id")
+                self.assertTrue(second_resp["already_playable"])
 
 
 if __name__ == "__main__":

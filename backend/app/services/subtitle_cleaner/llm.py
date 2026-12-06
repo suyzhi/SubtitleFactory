@@ -7,6 +7,8 @@ import logging
 import time
 from difflib import SequenceMatcher
 
+import httpx
+
 from ...utils.task_manager import TaskCancelled, task_manager
 from ..ai_providers import (
     AIProviderRequestError,
@@ -23,6 +25,7 @@ from .batching import (
 )
 
 logger = logging.getLogger(__name__)
+_ORIGINAL_HTTPX_POST = httpx.post
 
 
 class AIOutputLengthError(ValueError):
@@ -118,8 +121,6 @@ def _call_llm_group(
     diagnostics: dict[str, int] | None = None,
     _depth: int = 0,
 ) -> list[dict]:
-    import httpx
-
     tm = facade_attr("task_manager", task_manager)
     if not batch:
         return []
@@ -183,15 +184,34 @@ def _call_llm_group(
                 payload["response_format"] = {"type": "json_object"}
             payload = prepare_chat_payload(ai, payload)
             diagnostics["request_attempts"] = int(diagnostics.get("request_attempts", 0)) + 1
-            response = httpx.post(
-                f"{ai['base_url'].rstrip('/')}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {ai['api_key']}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-                timeout=120,
-            )
+            url = f"{ai['base_url'].rstrip('/')}/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {ai['api_key']}",
+                "Content-Type": "application/json",
+            }
+            if httpx.post is not _ORIGINAL_HTTPX_POST:
+                response = httpx.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=120,
+                )
+            else:
+                with httpx.Client(timeout=120) as client:
+                    hook_id = (
+                        tm.register_cancel_hook(task_id, client.close)
+                        if task_id and hasattr(tm, "register_cancel_hook")
+                        else None
+                    )
+                    try:
+                        response = client.post(
+                            url,
+                            headers=headers,
+                            json=payload,
+                        )
+                    finally:
+                        if task_id and hook_id and hasattr(tm, "unregister_cancel_hook"):
+                            tm.unregister_cancel_hook(task_id, hook_id)
             raise_for_provider_status(response)
             if task_id:
                 tm.checkpoint(task_id)

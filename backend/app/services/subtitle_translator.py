@@ -263,11 +263,20 @@ def _call_llm_translate(batch: list, system_prompt: str, ai: dict,
             task_manager.checkpoint(task_id)
         try:
             with httpx.Client(timeout=120) as client:
-                response = client.post(
-                    f"{ai['base_url'].rstrip('/')}/chat/completions",
-                    headers=headers,
-                    json=payload,
+                hook_id = (
+                    task_manager.register_cancel_hook(task_id, client.close)
+                    if task_id and hasattr(task_manager, "register_cancel_hook")
+                    else None
                 )
+                try:
+                    response = client.post(
+                        f"{ai['base_url'].rstrip('/')}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    )
+                finally:
+                    if task_id and hook_id and hasattr(task_manager, "unregister_cancel_hook"):
+                        task_manager.unregister_cancel_hook(task_id, hook_id)
                 raise_for_provider_status(response)
                 if task_id:
                     task_manager.checkpoint(task_id)

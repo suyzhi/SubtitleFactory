@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -334,12 +335,310 @@ def _segments_from_coreml_json(payload: dict) -> tuple[list[ParakeetSegment], fl
 def _terminate_coreml_process(process: Any, timeout: float = 1.5) -> None:
     if process.poll() is not None:
         return
-    process.terminate()
+    try:
+        pgid = os.getpgid(process.pid) if isinstance(getattr(process, "pid", None), int) else None
+    except OSError:
+        pgid = None
+    if pgid and pgid > 1 and pgid != os.getpgrp() and hasattr(os, "killpg"):
+        try:
+            import signal
+
+            os.killpg(pgid, signal.SIGCONT)
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            process.terminate()
+    else:
+        process.terminate()
     try:
         process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=timeout)
+        if pgid and pgid > 1 and pgid != os.getpgrp() and hasattr(os, "killpg"):
+            try:
+                import signal
+
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                process.kill()
+        else:
+            process.kill()
+        try:
+            process.wait(timeout=timeout)
+        except Exception:
+            pass
+
+
+class _CoreMLDaemonSession:
+    """Persistent warm `parakeet-coreml --serve` process eliminating repeated model reloads."""
+
+    def __init__(self, runtime: CoreMLRuntime) -> None:
+        self.runtime = runtime
+        self.use_lock = threading.Lock()
+        self.process: subprocess.Popen[str] | None = None
+        self.output_queue: queue.Queue[Any] = queue.Queue()
+        self.reader_thread: threading.Thread | None = None
+        self.reader_done = False
+        self.ready = False
+        self._eof_sentinel = object()
+
+    def ensure_started(self, task_id: str | None, tm: Any) -> bool:
+        if self.process is not None and self.process.poll() is None and self.ready:
+            return True
+        self.close()
+        command = [
+            str(self.runtime.cli_path),
+            "--model",
+            str(self.runtime.model_dir),
+            "--serve",
+        ]
+        try:
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
+        except OSError:
+            return False
+
+        self.process = proc
+        self.output_queue = queue.Queue()
+        self.reader_done = False
+        self.ready = False
+
+        def read_loop() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        self.output_queue.put(line)
+            finally:
+                self.output_queue.put(self._eof_sentinel)
+
+        self.reader_thread = threading.Thread(
+            target=read_loop, name="parakeet-coreml-daemon-reader", daemon=True
+        )
+        self.reader_thread.start()
+
+        if task_id and hasattr(tm, "register_process"):
+            tm.register_process(task_id, proc)
+        try:
+            deadline = time.monotonic() + 120.0
+            while time.monotonic() < deadline:
+                if task_id and hasattr(tm, "checkpoint"):
+                    tm.checkpoint(task_id)
+                try:
+                    item = self.output_queue.get(timeout=0.1)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        self.close()
+                        return False
+                    continue
+                if item is self._eof_sentinel:
+                    self.reader_done = True
+                    self.close()
+                    return False
+                if isinstance(item, str):
+                    event = _parse_coreml_status_line(item)
+                    if event and event.get("status") == "ready":
+                        self.ready = True
+                        return True
+                    if event and event.get("status") == "error":
+                        self.close()
+                        return False
+            self.close()
+            return False
+        except BaseException:
+            self.close()
+            raise
+
+    def transcribe(
+        self,
+        task_id: str,
+        audio_path: str,
+        output_dir: Path,
+        output_filename: str,
+        tm: Any,
+    ) -> dict:
+        proc = self.process
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            raise RuntimeError("parakeet-coreml 常驻服务未就绪")
+        if hasattr(tm, "register_process"):
+            tm.register_process(task_id, proc)
+
+        req_id = uuid.uuid4().hex
+        req_payload = {
+            "id": req_id,
+            "input": str(Path(audio_path).resolve()),
+            "output_dir": str(output_dir.resolve()),
+            "output_filename": output_filename,
+            "output_format": "json",
+        }
+        expected_output = output_dir / f"{output_filename}.json"
+        lines: list[str] = []
+        reported_output: Path | None = None
+        last_progress_update = 0.0
+        last_reported_progress = -1
+        keep_daemon = False
+        try:
+            proc.stdin.write(json.dumps(req_payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+
+            while True:
+                tm.checkpoint(task_id)
+                try:
+                    item = self.output_queue.get(timeout=0.1)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        detail = "\n".join(lines[-10:]) or f"退出码 {proc.returncode}"
+                        raise RuntimeError(f"Parakeet Core ML 常驻进程意外退出：{detail}")
+                    continue
+                if item is self._eof_sentinel:
+                    self.reader_done = True
+                    detail = "\n".join(lines[-10:]) or "服务流结束"
+                    raise RuntimeError(f"Parakeet Core ML 常驻进程中断：{detail}")
+                if not isinstance(item, str):
+                    continue
+                stripped = item.strip()
+                if stripped:
+                    lines.append(stripped)
+                    lines = lines[-80:]
+                event = _parse_coreml_status_line(item)
+                if not event:
+                    continue
+                evt_id = event.get("id")
+                if evt_id is not None and evt_id != req_id:
+                    continue
+                status = event.get("status")
+                if status == "progress":
+                    progress = max(0, min(100, int(_float_time(event.get("progress"), 0))))
+                    now = time.monotonic()
+                    if (
+                        progress != last_reported_progress
+                        and (progress in (0, 100) or now - last_progress_update >= 0.25)
+                    ):
+                        last_progress_update = now
+                        last_reported_progress = progress
+                        tm.update_task(
+                            task_id,
+                            step="transcribing",
+                            progress=5 + progress * 0.75,
+                            message=f"Parakeet Core ML 正在转写：{progress}%",
+                            details={
+                                "coreml": {
+                                    "status": "running",
+                                    "progress": progress,
+                                    "source": self.runtime.source,
+                                    "warm_daemon": True,
+                                }
+                            },
+                        )
+                elif status == "success":
+                    if event.get("result"):
+                        reported_output = Path(str(event["result"])).expanduser().resolve()
+                    keep_daemon = True
+                    break
+                elif status == "error":
+                    raise RuntimeError(str(event.get("message") or "Parakeet Core ML 转写失败"))
+
+            result_path = (
+                reported_output if reported_output and reported_output.is_file() else expected_output
+            )
+            try:
+                result_path.relative_to(output_dir)
+            except ValueError as exc:
+                raise RuntimeError("Parakeet Core ML CLI 返回了输出目录之外的文件") from exc
+            if not result_path.is_file():
+                detail = "\n".join(lines[-12:])
+                raise RuntimeError(f"Parakeet Core ML CLI 未生成 JSON 结果：{detail}")
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise RuntimeError("Parakeet Core ML JSON 结果格式无效")
+            return payload
+        finally:
+            if hasattr(tm, "unregister_process"):
+                tm.unregister_process(task_id, proc)
+            if not keep_daemon:
+                self.close()
+
+    def close(self) -> None:
+        proc = self.process
+        self.process = None
+        self.ready = False
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None and proc.poll() is None:
+                proc.stdin.write("__QUIT__\n")
+                proc.stdin.flush()
+                proc.wait(timeout=0.4)
+        except Exception:
+            pass
+        _terminate_coreml_process(proc, timeout=0.8)
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+
+class _CoreMLDaemonPool:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sessions: dict[tuple[str, str], _CoreMLDaemonSession] = {}
+
+    def get_session(self, runtime: CoreMLRuntime) -> _CoreMLDaemonSession:
+        key = (str(runtime.cli_path.resolve()), str(runtime.model_dir.resolve()))
+        with self._lock:
+            session = self._sessions.get(key)
+            if session is None:
+                if len(self._sessions) >= 2:
+                    old_key, old_session = next(iter(self._sessions.items()))
+                    self._sessions.pop(old_key, None)
+                    old_session.close()
+                session = _CoreMLDaemonSession(runtime)
+                self._sessions[key] = session
+            return session
+
+    def prewarm(self, runtime: CoreMLRuntime) -> bool:
+        session = self.get_session(runtime)
+        with session.use_lock:
+            return session.ensure_started(None, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            session.close()
+
+
+_COREML_DAEMON_POOL = _CoreMLDaemonPool()
+
+
+def prewarm_coreml_runtime() -> bool:
+    """Warm up the bundled/discovered Parakeet Core ML daemon in the background."""
+    try:
+        from ..app_settings import get_effective_app_settings
+
+        settings = get_effective_app_settings()
+        default_model = str(settings.get("default_model") or "")
+        if default_model and default_model not in {"auto", PARAKEET_MODEL_ID}:
+            return False
+        runtime = discover_coreml_runtime(
+            settings.get("coreml_model_path"),
+            settings.get("coreml_cli_path"),
+            strict=False,
+        )
+        if runtime is None or runtime.cli_path.name != PARAKEET_COREML_CLI_NAME:
+            return False
+        return _COREML_DAEMON_POOL.prewarm(runtime)
+    except Exception:
+        return False
 
 
 def _run_coreml_cli(
@@ -348,24 +647,60 @@ def _run_coreml_cli(
     runtime: CoreMLRuntime,
     popen_factory: Callable[..., Any] | None = None,
 ) -> dict:
-    """Run Memo's CLI while consuming progress and honoring cancellation."""
+    """Run Parakeet Core ML via warm `--serve` daemon when available, falling back to one-shot CLI."""
     tm = facade_attr("task_manager", task_manager)
-    popen_factory = popen_factory or subprocess.Popen
     tm.checkpoint(task_id)
+
+    if popen_factory is None and runtime.cli_path.name == PARAKEET_COREML_CLI_NAME:
+        session = _COREML_DAEMON_POOL.get_session(runtime)
+        with session.use_lock:
+            with tempfile.TemporaryDirectory(prefix="subtitle-factory-parakeet-coreml-") as folder:
+                output_dir = Path(folder).resolve()
+                if session.ensure_started(task_id, tm):
+                    return session.transcribe(
+                        task_id, audio_path, output_dir, "transcription", tm
+                    )
+
+    return _run_coreml_cli_oneshot(task_id, audio_path, runtime, popen_factory, tm)
+
+
+def _run_coreml_cli_oneshot(
+    task_id: str,
+    audio_path: str,
+    runtime: CoreMLRuntime,
+    popen_factory: Callable[..., Any] | None,
+    tm: Any,
+) -> dict:
+    """Run Memo/Parakeet CLI as a single-invocation process with pause/cancel support."""
+    popen_factory = popen_factory or subprocess.Popen
     with tempfile.TemporaryDirectory(prefix="subtitle-factory-parakeet-coreml-") as folder:
         output_dir = Path(folder).resolve()
         output_filename = "transcription"
         expected_output = output_dir / f"{output_filename}.json"
         command = _build_coreml_command(runtime, audio_path, output_dir, output_filename)
-        process = popen_factory(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
+        try:
+            process = popen_factory(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
+        except TypeError:
+            process = popen_factory(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        if hasattr(tm, "register_process"):
+            tm.register_process(task_id, process)
         output_queue: queue.Queue[Any] = queue.Queue()
         finished_reading = object()
         lines: list[str] = []
@@ -437,6 +772,8 @@ def _run_coreml_cli(
             _terminate_coreml_process(process)
             raise
         finally:
+            if hasattr(tm, "unregister_process"):
+                tm.unregister_process(task_id, process)
             if process.stdout is not None:
                 process.stdout.close()
             reader.join(timeout=1)

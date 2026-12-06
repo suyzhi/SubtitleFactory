@@ -95,6 +95,20 @@ async def lifespan(application: FastAPI):
     recover_playlist_batches(interrupted_tasks)
     stop_event = None
     worker = None
+    # Warm up the default Core ML ASR daemon asynchronously in production launches
+    # without delaying API readiness or sidecar startup health checks.
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        def _prewarm_asr():
+            try:
+                from .services.parakeet_transcriber.coreml import prewarm_coreml_runtime
+
+                prewarm_coreml_runtime()
+            except Exception:
+                logger.debug("异步预热转写引擎失败", exc_info=True)
+
+        threading.Thread(
+            target=_prewarm_asr, name="prewarm-asr", daemon=True
+        ).start()
     if capabilities.filesystem_automation:
         stop_event = threading.Event()
         worker = threading.Thread(
