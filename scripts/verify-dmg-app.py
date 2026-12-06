@@ -92,7 +92,7 @@ def verify_bundle(app_path: Path, minimum_macos_version: str) -> None:
         info = plistlib.load(handle)
     if info.get("LSMinimumSystemVersion") != minimum_macos_version:
         raise RuntimeError("DMG 内 App 的 LSMinimumSystemVersion 不正确")
-    executable = app_path / "Contents/MacOS/app"
+    executable = app_path / "Contents/MacOS" / str(info.get("CFBundleExecutable") or "app")
     file_description = run("file", executable, capture=True).stdout
     if "arm64" not in file_description:
         raise RuntimeError("DMG 内主程序不是 arm64")

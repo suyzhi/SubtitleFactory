@@ -41,7 +41,9 @@ final class BackendStore: ObservableObject {
         didSet { rebuildLibraryDerivedState() }
     }
     @Published var compactListMode: Bool = false
-    @Published var subtitleStyle = SubtitleStyleConfig()
+    @Published var subtitleStyle = SubtitleStyleConfig() {
+        didSet { persistSubtitleStyle() }
+    }
     @Published var collapsedGroups: Set<String> = []
     @Published var isTheaterMode: Bool = false
     @Published var isPlayerFullscreen: Bool = false
@@ -93,8 +95,20 @@ final class BackendStore: ObservableObject {
     private var segmentsCache: [String: [SubtitleSegment]] = [:]
     private var qualityCache: [String: [QualityIssue]] = [:]
 
+    private static let subtitleStyleDefaultsKey = "subtitle_factory_native_subtitle_style_v1"
+
     init() {
         imageCache.countLimit = 300
+        if let data = UserDefaults.standard.data(forKey: Self.subtitleStyleDefaultsKey),
+           let decoded = try? JSONDecoder().decode(SubtitleStyleConfig.self, from: data) {
+            subtitleStyle = decoded
+        }
+    }
+
+    private func persistSubtitleStyle() {
+        if let encoded = try? JSONEncoder().encode(subtitleStyle) {
+            UserDefaults.standard.set(encoded, forKey: Self.subtitleStyleDefaultsKey)
+        }
     }
 
     private let decoder: JSONDecoder = {
@@ -1713,13 +1727,25 @@ final class BackendStore: ObservableObject {
             busyHint = nil
         }
         do {
+            let origExportPx = Int((subtitleStyle.originalFontSize * 1.2).rounded())
+            let transExportPx = max(8, Int((subtitleStyle.translatedFontSize * 1.2).rounded()))
+            let stylePayload: [String: Any] = [
+                "originalFontSize": origExportPx,
+                "translatedFontSize": transExportPx,
+                "fontSize": origExportPx,
+                "marginV": max(0, Int((subtitleStyle.bottomOffset * (360.0 / 420.0)).rounded())),
+                "verticalPosition": max(0.0, min(100.0, 100.0 - (subtitleStyle.bottomOffset / 420.0 * 100.0))),
+                "backgroundMode": subtitleStyle.backgroundOpacity >= 0.12 ? "black" : "none",
+                "shadow": subtitleStyle.enableShadow
+            ]
             let resp: ExportResponse = try await requestJSON(
                 "/api/projects/\(project.id)/export",
                 method: "POST",
                 body: [
                     "format": format,
                     "bilingual": bilingual,
-                    "primary_language": "original"
+                    "primary_language": "original",
+                    "style": stylePayload
                 ]
             )
             if let taskId = resp.taskId, !taskId.isEmpty {

@@ -565,16 +565,56 @@ enum StudioWorkspaceMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-struct SubtitleStyleConfig: Equatable {
+struct SubtitleStyleConfig: Codable, Equatable {
+    static let originalFontSizeRange: ClosedRange<Double> = 10...68
+    static let translatedFontSizeRange: ClosedRange<Double> = 10...60
+    static let bottomOffsetRange: ClosedRange<Double> = 0...260
+    static let backgroundOpacityRange: ClosedRange<Double> = 0...0.92
+
     var overlayMode: PlayerSubtitleOverlayMode = .bilingual
     var originalFontSize: Double = 17
     var translatedFontSize: Double = 14
     var bottomOffset: Double = 22
     var backgroundOpacity: Double = 0.56
     var enableShadow: Bool = true
+
+    init(
+        overlayMode: PlayerSubtitleOverlayMode = .bilingual,
+        originalFontSize: Double = 17,
+        translatedFontSize: Double = 14,
+        bottomOffset: Double = 22,
+        backgroundOpacity: Double = 0.56,
+        enableShadow: Bool = true
+    ) {
+        self.overlayMode = overlayMode
+        self.originalFontSize = Self.clamp(originalFontSize, to: Self.originalFontSizeRange)
+        self.translatedFontSize = Self.clamp(translatedFontSize, to: Self.translatedFontSizeRange)
+        self.bottomOffset = Self.clamp(bottomOffset, to: Self.bottomOffsetRange)
+        self.backgroundOpacity = Self.clamp(backgroundOpacity, to: Self.backgroundOpacityRange)
+        self.enableShadow = enableShadow
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        overlayMode = try c.decodeIfPresent(PlayerSubtitleOverlayMode.self, forKey: .overlayMode) ?? .bilingual
+        let rawOrig = try c.decodeIfPresent(Double.self, forKey: .originalFontSize) ?? 17
+        let rawTrans = try c.decodeIfPresent(Double.self, forKey: .translatedFontSize) ?? 14
+        let rawOffset = try c.decodeIfPresent(Double.self, forKey: .bottomOffset) ?? 22
+        let rawOpacity = try c.decodeIfPresent(Double.self, forKey: .backgroundOpacity) ?? 0.56
+        originalFontSize = Self.clamp(rawOrig, to: Self.originalFontSizeRange)
+        translatedFontSize = Self.clamp(rawTrans, to: Self.translatedFontSizeRange)
+        bottomOffset = Self.clamp(rawOffset, to: Self.bottomOffsetRange)
+        backgroundOpacity = Self.clamp(rawOpacity, to: Self.backgroundOpacityRange)
+        enableShadow = try c.decodeIfPresent(Bool.self, forKey: .enableShadow) ?? true
+    }
+
+    private static func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
+        guard value.isFinite else { return range.lowerBound }
+        return min(max(value, range.lowerBound), range.upperBound)
+    }
 }
 
-enum PlayerSubtitleOverlayMode: String, CaseIterable, Identifiable {
+enum PlayerSubtitleOverlayMode: String, Codable, CaseIterable, Identifiable {
     case bilingual = "双语"
     case original = "原文"
     case translated = "译文"

@@ -831,6 +831,38 @@ class PersistenceAndExportTests(unittest.TestCase):
             self.assertIn(r"你好\N世界", content)
             self.assertNotIn("Hello\nWorld", content)
 
+    def test_ass_export_supports_large_font_sizes_and_wide_bottom_margins(self):
+        import pysubs2
+
+        segments = [{
+            "index": 1, "start": 0.0, "end": 1.5,
+            "raw_text": "Hello", "clean_text": "Hello", "translated_text": "你好",
+        }]
+        with tempfile.TemporaryDirectory() as folder:
+            low_margin_path = Path(folder) / "low.ass"
+            export_ass(
+                segments,
+                str(low_margin_path),
+                bilingual=True,
+                settings={"originalFontSize": 72, "translatedFontSize": 56, "marginV": 0},
+            )
+            low_subs = pysubs2.load(str(low_margin_path), encoding="utf-8-sig")
+            self.assertEqual(low_subs.styles["Default"].fontsize, 72)
+            self.assertEqual(low_subs.styles["Secondary"].fontsize, 56)
+            self.assertEqual(low_subs.styles["Default"].marginv, 0)
+
+            high_margin_path = Path(folder) / "high.ass"
+            export_ass(
+                segments,
+                str(high_margin_path),
+                bilingual=True,
+                settings={"originalFontSize": 72, "translatedFontSize": 56, "marginV": 220},
+            )
+            high_subs = pysubs2.load(str(high_margin_path), encoding="utf-8-sig")
+            self.assertEqual(high_subs.styles["Default"].fontsize, 72)
+            self.assertEqual(high_subs.styles["Secondary"].fontsize, 56)
+            self.assertEqual(high_subs.styles["Default"].marginv, 220)
+
     def test_srt_and_vtt_timestamps_round_trip_without_losing_a_millisecond(self):
         # Every millisecond of two seconds plus hour-scale values. Float
         # seconds such as 1.001 used to be truncated to 00:00:01,000.

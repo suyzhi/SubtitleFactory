@@ -149,9 +149,14 @@ def export_ass(segments: list, output_path: str, bilingual: bool = False,
     secondary_size = int(settings.get("translatedFontSize") or max(8, font_size - 2))
     play_res_x = max(320, int(settings.get("_play_res_x") or 640))
     play_res_y = max(320, int(settings.get("_play_res_y") or 360))
-    vertical_position = max(5, min(95, float(settings.get("verticalPosition", 88))))
+    vertical_position = max(0, min(100, float(settings.get("verticalPosition", 88))))
     safe_margin = max(0.03, min(0.15, float(settings.get("_safe_margin_ratio") or 0.03)))
-    margin_vertical = max(round(play_res_y * safe_margin), round((100 - vertical_position) / 100 * play_res_y))
+    if settings.get("marginV") is not None:
+        margin_vertical = max(0, min(play_res_y - 24, round(float(settings["marginV"]))))
+    elif "verticalPosition" in settings and "_safe_margin_ratio" not in settings:
+        margin_vertical = max(0, min(play_res_y - 24, round((100 - vertical_position) / 100 * play_res_y)))
+    else:
+        margin_vertical = max(round(play_res_y * safe_margin), round((100 - vertical_position) / 100 * play_res_y))
     margin_horizontal = max(20, round(play_res_x * max(safe_margin, (100 - float(settings.get("maxWidth", 94))) / 200)))
     background_mode = settings.get("backgroundMode", "none")
     shadow_enabled = bool(settings.get("shadow", True))

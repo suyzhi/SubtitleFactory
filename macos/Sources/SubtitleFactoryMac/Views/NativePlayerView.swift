@@ -4,6 +4,7 @@ import SwiftUI
 
 final class PlayerLayerNSView: NSView {
     let playerLayer = AVPlayerLayer()
+    private let stageLayer = CALayer()
 
     private static let disabledActions: [String: CAAction] = [
         "bounds": NSNull(),
@@ -24,21 +25,24 @@ final class PlayerLayerNSView: NSView {
     private weak var observedItem: AVPlayerItem?
     private var presentationSizeObserver: NSKeyValueObservation?
 
-    override var isFlipped: Bool { true }
-
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.actions = Self.disabledActions
-        layer?.masksToBounds = true
-        layer?.cornerCurve = .continuous
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 1.0).cgColor
+        layer?.masksToBounds = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        stageLayer.actions = Self.disabledActions
+        stageLayer.masksToBounds = true
+        stageLayer.cornerCurve = .continuous
+        stageLayer.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 1.0).cgColor
+        layer?.addSublayer(stageLayer)
 
         playerLayer.videoGravity = .resizeAspect
         playerLayer.backgroundColor = NSColor.clear.cgColor
         playerLayer.actions = Self.disabledActions
         playerLayer.bounds = CGRect(origin: .zero, size: canonicalVideoSize)
-        layer?.addSublayer(playerLayer)
+        stageLayer.addSublayer(playerLayer)
     }
 
     required init?(coder: NSCoder) {
@@ -60,6 +64,11 @@ final class PlayerLayerNSView: NSView {
         if cornersChanged {
             applyLayerTransformAndCorners()
         }
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        superview?.layer?.actions = Self.disabledActions
     }
 
     override func layout() {
@@ -101,24 +110,33 @@ final class PlayerLayerNSView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
+        superview?.layer?.actions = Self.disabledActions
+
         if let rootLayer = layer {
             rootLayer.actions = Self.disabledActions
-            rootLayer.masksToBounds = true
-            rootLayer.cornerCurve = .continuous
-            let effectiveRadius = max(topRadius, bottomRadius)
-            rootLayer.cornerRadius = effectiveRadius
-            if effectiveRadius <= 0.5 {
-                rootLayer.maskedCorners = []
-            } else if bottomRadius <= 0.5 {
-                rootLayer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-            } else {
-                rootLayer.maskedCorners = [
-                    .layerMinXMinYCorner,
-                    .layerMaxXMinYCorner,
-                    .layerMinXMaxYCorner,
-                    .layerMaxXMaxYCorner
-                ]
-            }
+            rootLayer.masksToBounds = false
+            rootLayer.cornerRadius = 0
+            rootLayer.backgroundColor = NSColor.clear.cgColor
+        }
+
+        stageLayer.actions = Self.disabledActions
+        stageLayer.frame = bounds
+        stageLayer.masksToBounds = true
+        stageLayer.cornerCurve = .continuous
+        let effectiveRadius = max(topRadius, bottomRadius)
+        stageLayer.cornerRadius = effectiveRadius
+        if effectiveRadius <= 0.5 {
+            stageLayer.maskedCorners = []
+        } else if bottomRadius <= 0.5 {
+            // Standalone CALayer (isGeometryFlipped == false) has MinY at bottom and MaxY at top.
+            stageLayer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        } else {
+            stageLayer.maskedCorners = [
+                .layerMinXMinYCorner,
+                .layerMaxXMinYCorner,
+                .layerMinXMaxYCorner,
+                .layerMaxXMaxYCorner
+            ]
         }
 
         Self.disableActionsRecursively(on: playerLayer)
@@ -132,7 +150,8 @@ final class PlayerLayerNSView: NSView {
         let w = bounds.width
         let h = bounds.height
         if w > 0.5 && h > 0.5 {
-            let scale = min(w / cw, h / ch)
+            let aspectDiff = abs((w / h) - (cw / ch))
+            let scale = aspectDiff < 0.03 ? max(w / cw, h / ch) : min(w / cw, h / ch)
             playerLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
             playerLayer.transform = CATransform3DMakeScale(scale, scale, 1.0)
         }
@@ -391,8 +410,19 @@ struct NativePlayerView: View {
         immersiveControlsVisible || !controller.isPlaying
     }
 
-    private var chromeFraction: CGFloat {
-        min(max(chromeHeight / 50.5, 0), 1)
+    private var showDockedChrome: Bool {
+        let minSafeChromeH = max(cornerRadius, 18.0)
+        return !isImmersive && !isCompactPreview && chromeHeight >= minSafeChromeH
+    }
+
+    private var visibleChromeH: CGFloat {
+        showDockedChrome ? max(chromeHeight, 0) : 0
+    }
+
+    private var chromeRevealOpacity: Double {
+        guard showDockedChrome else { return 0 }
+        let minSafeChromeH = max(cornerRadius, 18.0)
+        return Double(min(max((chromeHeight - minSafeChromeH) / max(50.5 - minSafeChromeH, 1), 0), 1))
     }
 
     private var stageTopCornerRadius: CGFloat {
@@ -400,41 +430,43 @@ struct NativePlayerView: View {
     }
 
     private var stageBottomCornerRadius: CGFloat {
-        isImmersive ? 0 : (chromeHeight > 2.0 ? 0 : max(cornerRadius, 0))
+        isImmersive ? 0 : (showDockedChrome ? 0 : max(cornerRadius, 0))
     }
 
     var body: some View {
-        let ch = max(chromeHeight, 0)
-        let frac = chromeFraction
+        let vh = max(videoHeight, 1)
+        let ch = visibleChromeH
+        let revealOpacity = chromeRevealOpacity
         let dividerH = min(2.5, ch)
         let barH = max(ch - dividerH, 0)
+        let outerCorner = isImmersive ? 0 : max(cornerRadius, 0)
 
         VStack(spacing: 0) {
             videoStageArea
-                .frame(height: max(videoHeight, 1))
+                .frame(height: vh)
 
-            if ch > 0.5 {
+            if showDockedChrome && ch > 0.5 {
                 PlayerDockedProgressBar(
                     timeModel: controller.timeModel,
                     trackColor: ThemePalette.surfaceInset(for: colorScheme)
                 )
                 .frame(height: dividerH)
-                .opacity(frac)
+                .opacity(revealOpacity)
 
                 transportBar(inImmersiveOverlay: false)
                     .frame(height: 48)
                     .frame(height: barH, alignment: .top)
                     .clipped()
-                    .opacity(frac)
+                    .opacity(revealOpacity)
                     .background(ThemePalette.surface(for: colorScheme))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(height: vh + ch, alignment: .top)
         .background(isImmersive ? Color.black : ThemePalette.surface(for: colorScheme))
-        .clipShape(RoundedRectangle(cornerRadius: max(cornerRadius, 0), style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: outerCorner, style: .continuous))
         .overlay {
             if !isImmersive {
-                RoundedRectangle(cornerRadius: max(cornerRadius, 0), style: .continuous)
+                RoundedRectangle(cornerRadius: outerCorner, style: .continuous)
                     .strokeBorder(ThemePalette.cardStroke(for: colorScheme), lineWidth: 1)
             }
         }
@@ -444,6 +476,7 @@ struct NativePlayerView: View {
             x: 0,
             y: isImmersive ? 0 : 3
         )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onChange(of: isImmersive) { _, entering in
             if entering {
                 wakeImmersiveControls()
@@ -470,6 +503,7 @@ struct NativePlayerView: View {
                     topCornerRadius: stageTopCornerRadius,
                     bottomCornerRadius: stageBottomCornerRadius
                 )
+                .transaction { if !isImmersive { $0.animation = nil } }
                 .contentShape(Rectangle())
                 .onTapGesture {
                     NSApp.keyWindow?.makeFirstResponder(nil)
@@ -526,21 +560,21 @@ struct NativePlayerView: View {
         }
         .overlay(alignment: .bottom) {
             if let seg = activeSegment, styleConfig.overlayMode != .off, !hideVideoCanvas {
+                let stageScale = isImmersive ? 1.32 : min(Double(max(videoHeight, 1)) / 380.0, 1.0)
+                let isSmallStage = !isImmersive && videoHeight < 220
+                let effectiveBottomOffset: CGFloat = isImmersive
+                    ? min(CGFloat(styleConfig.bottomOffset * 1.32) + (showImmersiveChrome ? 76 : 14), max(videoHeight - 80, 0))
+                    : min(CGFloat(styleConfig.bottomOffset * stageScale), max(videoHeight - (isSmallStage ? 34 : 52), 0))
                 subtitleOverlay(for: seg)
-                    .padding(.horizontal, isImmersive ? 48 : (isCompactPreview ? 12 : 24))
-                    .padding(
-                        .bottom,
-                        isImmersive
-                            ? styleConfig.bottomOffset + (showImmersiveChrome ? 86 : 28)
-                            : (isCompactPreview ? 8 : styleConfig.bottomOffset)
-                    )
+                    .padding(.horizontal, isImmersive ? 48 : CGFloat(max(10, 24 * stageScale)))
+                    .padding(.bottom, effectiveBottomOffset)
                     .animation(ThemePalette.Spring.snappy, value: showImmersiveChrome)
                     .transaction { if !isImmersive { $0.animation = nil } }
             }
         }
         .overlay(alignment: .topTrailing) {
             if isCompactPreview && videoURL != nil {
-                let compactPlayAlpha = max(0, 1.0 - chromeFraction * 1.4)
+                let compactPlayAlpha = Double(min(max((280.0 - videoHeight) / 110.0, 0), 1))
                 Button {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.76)) {
                         controller.togglePlayPause()
@@ -665,42 +699,39 @@ struct NativePlayerView: View {
 
     @ViewBuilder
     private func subtitleOverlay(for seg: SubtitleSegment) -> some View {
-        let scale: Double = isImmersive ? 1.32 : (isCompactPreview ? 0.44 : 1.0)
-        let origSize: Double = isCompactPreview
-            ? min(max(styleConfig.originalFontSize * scale, 7.5), 9.5)
-            : styleConfig.originalFontSize * scale
-        let transSize: Double = isCompactPreview
-            ? min(max(styleConfig.translatedFontSize * scale, 6.5), 8.5)
-            : styleConfig.translatedFontSize * scale
+        let stageScale: Double = isImmersive ? 1.32 : min(Double(max(videoHeight, 1)) / 380.0, 1.0)
+        let isSmallStage = !isImmersive && videoHeight < 220
+        let origSize: Double = max(styleConfig.originalFontSize * stageScale, 6.5)
+        let transSize: Double = max(styleConfig.translatedFontSize * stageScale, 6.0)
         let orig = seg.primaryDisplayText
         let trans = seg.translatedText
         let showOrig = (styleConfig.overlayMode == .bilingual || styleConfig.overlayMode == .original) && !orig.isEmpty
         let showTrans = (styleConfig.overlayMode == .bilingual || styleConfig.overlayMode == .translated) && !trans.isEmpty
 
         if showOrig || showTrans {
-            VStack(spacing: isImmersive ? 6 : (isCompactPreview ? 1.5 : 4)) {
+            VStack(spacing: isImmersive ? 6 : CGFloat(max(1.5, 4 * stageScale))) {
                 if showOrig {
                     Text(orig)
                         .font(.system(size: origSize, weight: .semibold))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
-                        .lineLimit(isCompactPreview ? 2 : nil)
-                        .minimumScaleFactor(isCompactPreview ? 0.78 : 1.0)
+                        .lineLimit(isSmallStage ? 2 : nil)
+                        .minimumScaleFactor(isSmallStage ? 0.65 : 1.0)
                 }
                 if showTrans {
                     Text(trans)
                         .font(.system(size: transSize, weight: .medium))
                         .foregroundStyle(.white.opacity(0.88))
                         .multilineTextAlignment(.center)
-                        .lineLimit(isCompactPreview ? 2 : nil)
-                        .minimumScaleFactor(isCompactPreview ? 0.78 : 1.0)
+                        .lineLimit(isSmallStage ? 2 : nil)
+                        .minimumScaleFactor(isSmallStage ? 0.65 : 1.0)
                 }
             }
-            .padding(.horizontal, isImmersive ? 18 : (isCompactPreview ? 7 : 14))
-            .padding(.vertical, isImmersive ? 10 : (isCompactPreview ? 3.5 : 8))
+            .padding(.horizontal, isImmersive ? 18 : CGFloat(max(6, 14 * stageScale)))
+            .padding(.vertical, isImmersive ? 10 : CGFloat(max(3, 8 * stageScale)))
             .background(
                 .black.opacity(styleConfig.backgroundOpacity),
-                in: RoundedRectangle(cornerRadius: isCompactPreview ? 6 : 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: isImmersive ? 12 : CGFloat(max(5, 10 * stageScale)), style: .continuous)
             )
             .shadow(
                 color: styleConfig.enableShadow ? .black.opacity(0.35) : .clear,

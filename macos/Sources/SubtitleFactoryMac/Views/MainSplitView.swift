@@ -330,7 +330,7 @@ struct MainSplitView: View {
                 Picker("工作区", selection: Binding(
                     get: { store.studioMode },
                     set: { newMode in
-                        withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
                             store.studioMode = newMode
                         }
                     }

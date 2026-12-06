@@ -416,11 +416,11 @@ const SubtitlePlayer = forwardRef<SubtitlePlayerHandle, Props>(function Subtitle
           </label>
         </div>
         <label>原文字号 <span>{style.originalFontSize}px</span>
-          <input type="range" min={1} max={58} value={style.originalFontSize}
+          <input type="range" min={1} max={96} value={style.originalFontSize}
             onChange={event => updateStyle({ originalFontSize: Number(event.target.value) })} />
         </label>
         <label>译文字号 <span>{style.translatedFontSize}px</span>
-          <input type="range" min={1} max={58} value={style.translatedFontSize}
+          <input type="range" min={1} max={96} value={style.translatedFontSize}
             onChange={event => updateStyle({ translatedFontSize: Number(event.target.value) })} />
         </label>
         <label>字幕位置 <span>{style.verticalPosition}%</span>

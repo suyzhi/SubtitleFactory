@@ -254,6 +254,9 @@ enum WindowDebugSnapshotter {
                 let warmMs = (CFAbsoluteTimeGetCurrent() - tWarmOpen) * 1000.0
                 perfLines.append(String(format: "warm_open_project_instant_ms = %.3f (segs=%d)", warmMs, warmCount))
 
+                let savedAppearance = store.appearanceMode
+                let savedStyle = store.subtitleStyle
+
                 store.studioMode = .subtitles
                 store.isTheaterMode = false
                 store.isPlayerFullscreen = false
@@ -263,38 +266,78 @@ enum WindowDebugSnapshotter {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("01_studio_edit.png"))
 
-                // Transition Edit -> Export: rapid mid-flight frames to verify ZERO black matte slab!
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+                // Transition Edit -> Export: rapid mid-flight frames to verify ZERO black bottom edge!
+                withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
                     store.studioMode = .export
                 }
                 try? await Task.sleep(nanoseconds: 70_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("02_midflight_edit_to_export_70ms.png"))
                 try? await Task.sleep(nanoseconds: 70_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("03_midflight_edit_to_export_140ms.png"))
-                try? await Task.sleep(nanoseconds: 360_000_000)
+                try? await Task.sleep(nanoseconds: 520_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("04_studio_export_settled.png"))
 
                 // Style -> Export mid-flight
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
                     store.studioMode = .style
                 }
                 try? await Task.sleep(nanoseconds: 480_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("05_studio_style.png"))
 
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
                     store.studioMode = .export
                 }
                 try? await Task.sleep(nanoseconds: 80_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("06_midflight_style_to_export_80ms.png"))
                 try? await Task.sleep(nanoseconds: 80_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("07_midflight_style_to_export_160ms.png"))
+                try? await Task.sleep(nanoseconds: 360_000_000)
 
-                // Theater Mode
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+                // Dark mode Edit -> Export and Style -> Export mid-flight
+                store.appearanceMode = .dark
+                store.studioMode = .subtitles
+                try? await Task.sleep(nanoseconds: 480_000_000)
+                withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
+                    store.studioMode = .export
+                }
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("09_dark_midflight_edit_to_export_90ms.png"))
+                try? await Task.sleep(nanoseconds: 420_000_000)
+
+                store.studioMode = .style
+                try? await Task.sleep(nanoseconds: 480_000_000)
+                withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
+                    store.studioMode = .export
+                }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("10_dark_midflight_style_to_export_120ms.png"))
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("11_dark_export_settled.png"))
+
+                // Large font & wide bottom offset verification in Style mode
+                store.appearanceMode = .light
+                store.studioMode = .style
+                store.subtitleStyle = SubtitleStyleConfig(
+                    overlayMode: .bilingual,
+                    originalFontSize: 48,
+                    translatedFontSize: 36,
+                    bottomOffset: 120,
+                    backgroundOpacity: 0.56,
+                    enableShadow: true
+                )
+                try? await Task.sleep(nanoseconds: 480_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("12_style_large_font_high_offset.png"))
+
+                // Restore style before normal Theater Mode check
+                store.subtitleStyle = savedStyle
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
                     store.isTheaterMode = true
                 }
                 try? await Task.sleep(nanoseconds: 480_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("08_theater_full_window.png"))
+
+                store.appearanceMode = savedAppearance
             }
 
             writeReport(perfLines.joined(separator: "\n") + "\n", to: outputDir.appendingPathComponent("perf_metrics.txt"))

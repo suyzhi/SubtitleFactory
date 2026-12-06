@@ -197,7 +197,7 @@ struct ProjectStudioView: View {
                 .frame(width: canvasGeo.size.width, height: canvasGeo.size.height)
                 .opacity(isImmersivePlayer ? 0 : 1)
                 .allowsHitTesting(!isImmersivePlayer)
-                .animation(.spring(response: 0.36, dampingFraction: 0.96), value: layoutStateSignature)
+                .animation(.spring(response: 0.34, dampingFraction: 1.0), value: layoutStateSignature)
 
                 if playerGeo.width > 1 && playerGeo.videoHeight > 1 {
                     AnimatablePlayerContainer(
@@ -223,8 +223,9 @@ struct ProjectStudioView: View {
                             onToggleTheater: toggleTheaterMode,
                             onToggleFullscreen: togglePlayerFullscreen
                         )
+                        .transaction { if !isImmersivePlayer { $0.animation = nil } }
                     }
-                    .animation(.spring(response: 0.36, dampingFraction: 0.96), value: layoutStateSignature)
+                    .animation(.spring(response: 0.34, dampingFraction: 1.0), value: layoutStateSignature)
                 }
             }
             .coordinateSpace(name: "studioCanvasSpace")
@@ -366,7 +367,7 @@ struct ProjectStudioView: View {
     }
 
     private func toggleTheaterMode() {
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
             if store.isPlayerFullscreen {
                 store.isPlayerFullscreen = false
             }
@@ -379,7 +380,7 @@ struct ProjectStudioView: View {
     }
 
     private func togglePlayerFullscreen() {
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.96)) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
             store.isPlayerFullscreen.toggle()
         }
         playerController.showHUD(
@@ -1195,7 +1196,7 @@ struct ProjectStudioView: View {
                         title: "原文字号",
                         valueLabel: "\(Int(store.subtitleStyle.originalFontSize)) pt",
                         value: $store.subtitleStyle.originalFontSize,
-                        range: 12...28,
+                        range: SubtitleStyleConfig.originalFontSizeRange,
                         step: 1
                     )
 
@@ -1203,7 +1204,7 @@ struct ProjectStudioView: View {
                         title: "译文字号",
                         valueLabel: "\(Int(store.subtitleStyle.translatedFontSize)) pt",
                         value: $store.subtitleStyle.translatedFontSize,
-                        range: 11...24,
+                        range: SubtitleStyleConfig.translatedFontSizeRange,
                         step: 1
                     )
 
@@ -1211,7 +1212,7 @@ struct ProjectStudioView: View {
                         title: "底部边距",
                         valueLabel: "\(Int(store.subtitleStyle.bottomOffset)) pt",
                         value: $store.subtitleStyle.bottomOffset,
-                        range: 10...64,
+                        range: SubtitleStyleConfig.bottomOffsetRange,
                         step: 2
                     )
 
@@ -1219,7 +1220,7 @@ struct ProjectStudioView: View {
                         title: "背景底色透明度",
                         valueLabel: "\(Int((store.subtitleStyle.backgroundOpacity * 100).rounded()))%",
                         value: $store.subtitleStyle.backgroundOpacity,
-                        range: 0...0.88,
+                        range: SubtitleStyleConfig.backgroundOpacityRange,
                         step: 0.04
                     )
 

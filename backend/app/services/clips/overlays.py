@@ -147,7 +147,7 @@ def _subtitle_overlay_paths(
         16, round(float(style.get("translatedFontSize") or original_size * 0.82) * scale)
     )
     font_family = str(style.get("fontFamily") or "Arial")
-    vertical_position = max(10, min(94, float(style.get("verticalPosition", 88))))
+    vertical_position = max(2, min(99, float(style.get("verticalPosition", 88))))
     margin = max(round(height * 0.055), 28)
     maximum_width = min(
         width - margin * 2, width * max(0.2, min(1, float(style.get("maxWidth", 85)) / 100))
@@ -173,7 +173,7 @@ def _subtitle_overlay_paths(
         fitted_original, fitted_translated = original_size, translated_size
         rendered: list[tuple[str, str, Any]] = []
         dimensions: list[tuple[float, float, float, float]] = []
-        maximum_height = height * (0.32 if height > width else 0.28)
+        maximum_height = height * (0.48 if height > width else 0.45)
         maximum_lines = 5 if height > width else 4
         while True:
             original_font = ImageFont.truetype(_font_path(font_family, needs_cjk), fitted_original)

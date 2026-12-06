@@ -25,6 +25,11 @@ versions = {
         (ROOT / "scripts/package-app-store.sh").read_text(),
         re.MULTILINE,
     ).group(1),
+    "native_package_script": re.search(
+        r'^VERSION="([^"]+)"',
+        (ROOT / "macos/scripts/package-native-app.sh").read_text(),
+        re.MULTILINE,
+    ).group(1),
     "readme": re.search(
         r'^# 字幕工厂 ([^\s]+)',
         (ROOT / "README.md").read_text(),
