@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 MACOS_DIR="$ROOT/macos"
-VERSION="0.6.1"
+VERSION="0.7.0"
 EXECUTABLE_NAME="SubtitleFactoryMac"
 UI_MARKER="subtitle-factory-ui:professional-v2"
 UI_LAYOUT_MARKER="subtitle-factory-ui:library-workspace-v2"

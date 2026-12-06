@@ -352,7 +352,7 @@ final class BackendStore: ObservableObject {
         let workingDir: URL?
 
         var env = ProcessInfo.processInfo.environment
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.6.1"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.7.0"
         var pathPrefix = "/opt/homebrew/bin:/usr/local/bin"
 
         if !forceDevBackend,
