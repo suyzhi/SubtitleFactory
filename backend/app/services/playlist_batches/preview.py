@@ -6,7 +6,7 @@ import json
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from ...models.database import get_db
 from ...utils.config import PROJECTS_DIR
@@ -29,9 +29,25 @@ def is_youtube_playlist_url(url: str) -> bool:
     except ValueError:
         return False
     host = (parsed.hostname or "").lower().rstrip(".")
-    return (host == "youtube.com" or host.endswith(".youtube.com")) and bool(
-        parse_qs(parsed.query).get("list")
+    is_yt_host = (
+        host == "youtube.com"
+        or host.endswith(".youtube.com")
+        or host in {"youtu.be", "www.youtu.be"}
     )
+    list_ids = [item.strip() for item in parse_qs(parsed.query).get("list", []) if item.strip()]
+    return is_yt_host and bool(list_ids)
+
+
+def canonicalize_playlist_url(url: str) -> str:
+    """Canonicalize any YouTube URL with ``list=`` to ``youtube.com/playlist?list=...``."""
+    value = (url or "").strip()
+    if not is_youtube_playlist_url(value):
+        return value
+    parsed = urlparse(value)
+    list_ids = [item.strip() for item in parse_qs(parsed.query).get("list", []) if item.strip()]
+    if not list_ids:
+        return value
+    return f"https://www.youtube.com/playlist?{urlencode({'list': list_ids[0]})}"
 
 
 def _entry_thumbnail(entry: dict[str, Any]) -> str | None:
@@ -51,6 +67,7 @@ def preview_playlist(url: str) -> dict[str, Any]:
         raise PlaylistBatchError(
             "请输入有效的 YouTube 播放列表链接", "PLAYLIST_URL_INVALID", recoverable=False
         )
+    canonical_url = canonicalize_playlist_url(value)
     options = {
         "extract_flat": "in_playlist",
         "skip_download": True,
@@ -74,7 +91,7 @@ def preview_playlist(url: str) -> dict[str, Any]:
     extract_fn = facade_attr("extract_youtube_info", extract_youtube_info)
     try:
         info, attempt_details = extract_fn(
-            value,
+            canonical_url,
             options=options,
             task_id=f"playlist-preview-{uuid.uuid4().hex[:8]}",
             stage="playlist_preview",
@@ -156,7 +173,7 @@ def preview_playlist(url: str) -> dict[str, Any]:
         "playlist": {
             "id": str(info["id"]),
             "title": str(info.get("title") or "YouTube 播放列表"),
-            "url": str(info.get("webpage_url") or value),
+            "url": canonicalize_playlist_url(str(info.get("webpage_url") or canonical_url)),
             "channel": str(info.get("channel") or info.get("uploader") or ""),
             "thumbnail_url": thumbnail,
             "item_count": len(entries),
@@ -239,6 +256,7 @@ def create_or_sync_playlist(preview: dict[str, Any], configuration: dict[str, An
 
     _validate_configuration(configuration)
     playlist = preview["playlist"]
+    playlist_url = canonicalize_playlist_url(str(playlist.get("url") or ""))
     media_mode = "local"
     now = _now()
     created = False
@@ -259,7 +277,7 @@ def create_or_sync_playlist(preview: dict[str, Any], configuration: dict[str, An
                 (
                     playlist["title"],
                     playlist["title"],
-                    playlist["url"],
+                    playlist_url,
                     playlist["channel"],
                     playlist["thumbnail_url"],
                     json.dumps(configuration, ensure_ascii=False),
@@ -283,7 +301,7 @@ def create_or_sync_playlist(preview: dict[str, Any], configuration: dict[str, An
                     now,
                     now,
                     PLAYLIST_KIND,
-                    playlist["url"],
+                    playlist_url,
                     playlist["id"],
                     playlist["title"],
                     playlist["channel"],
@@ -392,10 +410,12 @@ def create_or_sync_playlist(preview: dict[str, Any], configuration: dict[str, An
         (Path(projects_dir) / project_id).mkdir(parents=True, exist_ok=True)
     facade_attr("_dispatch_batch", _dispatch_batch)(batch_id)
     _refresh_batch(batch_id)
+    detail = get_batch_detail(batch_id)
     return {
         "action": "created" if created else "synced",
         "batch_id": batch_id,
         "added_count": len(new_items),
         "existing_count": max(0, len(preview["items"]) - len(new_items)),
-        "batch": get_batch_detail(batch_id)["batch"],
+        "batch": detail["batch"],
+        "items": detail["items"],
     }

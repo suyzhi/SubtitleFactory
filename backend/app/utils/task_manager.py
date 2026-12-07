@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
 
@@ -155,13 +156,13 @@ class TaskManager:
             yield
         finally:
             with self._lock:
-                stack = self._progress_scopes.get(task_id)
-                if stack:
-                    if stack[-1] == scope:
-                        stack.pop()
-                    elif scope in stack:
-                        stack.remove(scope)
-                    if not stack:
+                remaining = self._progress_scopes.get(task_id)
+                if remaining:
+                    if remaining[-1] == scope:
+                        remaining.pop()
+                    elif scope in remaining:
+                        remaining.remove(scope)
+                    if not remaining:
                         self._progress_scopes.pop(task_id, None)
 
     def _map_progress_locked(
@@ -620,6 +621,15 @@ class TaskManager:
             timer.daemon = True
             timer.start()
 
+        if task_type in {"transcribe", "workflow"} and future is not None and not future.done():
+            # Give cooperative transcription workers a brief window to flush DraftWriter
+            # and finalize transcription_runs.finished_at before cancel_task returns,
+            # preventing a post-cancel race on partial draft recovery.
+            try:
+                wait_futures([future], timeout=2.5)
+            except Exception:
+                logger.debug("Waiting for cancelled transcription worker failed", exc_info=True)
+
         if task_type == "clip_render_batch":
             try:
                 from ..models.database import get_db
@@ -736,7 +746,7 @@ class TaskManager:
                             continue
                         logger.error(f"[TaskManager] 任务失败: {task_id} - {str(e)}", exc_info=True)
                         actions = list(getattr(e, "available_actions", ["retry"] if recoverable else []))
-                        suggestion = getattr(e, "suggestion", "请复制诊断信息并检查运行日志")
+                        suggestion = getattr(e, "suggestion", "请检查错误说明后重试")
                         failure_details = {"failure_suggestion": suggestion}
                         if current.get("type") == "workflow":
                             failure_details["stages"] = {key: "failed" if value == "running" else value for key,value in (current.get("details",{}).get("stages") or {}).items()}

@@ -163,7 +163,10 @@ def get_parakeet_model_status(
         }
     assets = _asset_paths(Path(cache_root or MODELS_DIR).expanduser().resolve())
     ready = _model_cache_is_valid(assets)
-    partial = assets.model_dir.exists() or assets.vad.exists()
+    # silero_vad.onnx is shared with other sherpa/Qwen models, so its presence alone
+    # must never flag Parakeet ONNX as an invalid partial download.
+    archive_part = assets.model_dir.parent / f"{PARAKEET_MODEL_DIR_NAME}.tar.bz2.part"
+    partial = assets.model_dir.exists() or archive_part.exists()
     archive_bytes = facade_attr("PARAKEET_ARCHIVE_BYTES", PARAKEET_ARCHIVE_BYTES)
     silero_bytes = facade_attr("SILERO_VAD_BYTES", SILERO_VAD_BYTES)
     return {

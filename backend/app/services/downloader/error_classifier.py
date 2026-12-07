@@ -76,13 +76,37 @@ def _exception_chain(exc: BaseException) -> list[BaseException]:
     return chain
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_PREFIX_NOISE_RE = re.compile(r"^(?:error|warning)\s*:\s*", re.IGNORECASE)
+
+
 def _safe_error_text(exc: BaseException) -> tuple[str, str]:
     chain = _exception_chain(exc)
     values: list[str] = []
+    normalized_kept: list[str] = []
     for item in chain:
-        for value in (getattr(item, "orig_msg", None), str(item)):
-            if value and value not in values:
-                values.append(str(value))
+        for raw_value in (getattr(item, "orig_msg", None), str(item)):
+            if not raw_value:
+                continue
+            cleaned = " ".join(_ANSI_ESCAPE_RE.sub("", str(raw_value)).split())
+            if not cleaned:
+                continue
+            key = _PREFIX_NOISE_RE.sub("", cleaned).casefold()
+            if not key:
+                continue
+            if any(key == existing or key in existing for existing in normalized_kept):
+                continue
+            # If the new message is strictly more informative than an earlier fragment, replace it.
+            replaced = False
+            for idx, existing in enumerate(normalized_kept):
+                if existing in key:
+                    values[idx] = cleaned
+                    normalized_kept[idx] = key
+                    replaced = True
+                    break
+            if not replaced:
+                values.append(cleaned)
+                normalized_kept.append(key)
     raw = " | ".join(values)
     # Do not persist signed media URLs, Cookie values, or long opaque tokens.
     safe = re.sub(r"https?://\S+", "[redacted-url]", raw)
@@ -406,7 +430,7 @@ def _classify_download_error(
         f"视频下载失败：{safe_text or type(exc).__name__}",
         "DOWNLOAD_FAILED",
         actions=["retry"],
-        suggestion="请复制脱敏诊断信息；该错误不会被后台自动循环重试",
+        suggestion="请检查视频链接是否有效或稍后重试；该错误不会被后台自动循环重试",
         details=diagnostic,
     )
 

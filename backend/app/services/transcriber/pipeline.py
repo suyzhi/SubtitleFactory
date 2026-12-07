@@ -133,6 +133,7 @@ def _publish_postprocessed_segments(
     task_id: str,
     run_id: str,
     project_id: str,
+    split_long_segments: bool = False,
 ) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
     task_manager.checkpoint(task_id)
     db_reader = get_db()
@@ -165,7 +166,10 @@ def _publish_postprocessed_segments(
             "too_long_count": 0,
         }
 
-    processed, merge_count, split_count = _post_process_segments(draft_segments)
+    processed, merge_count, split_count = _post_process_segments(
+        draft_segments,
+        split_long_segments=split_long_segments,
+    )
     task_manager.checkpoint(task_id)
 
     db_writer = get_db()
@@ -445,6 +449,7 @@ def _transcribe_audio(task_id, audio_path, project_id, language, model_size, run
         task_id=task_id,
         run_id=run_id,
         project_id=project_id,
+        split_long_segments=model_id in QWEN_ASR_MODEL_IDS,
     )
     total_final = stats["total_final"]
     task_manager.update_task(

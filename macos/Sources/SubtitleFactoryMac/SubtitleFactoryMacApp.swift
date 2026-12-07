@@ -47,6 +47,36 @@ struct SubtitleFactoryMacApp: App {
         .windowToolbarStyle(.unified(showsTitle: false))
         .defaultSize(width: 1360, height: 860)
         .commands {
+            CommandGroup(after: .newItem) {
+                Button("导入音视频…") {
+                    store.pickAndImportLocalFile()
+                }
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled(store.connectionState != .connected)
+
+                Button("添加链接…") {
+                    if store.activeProject != nil {
+                        store.closeActiveProject()
+                    }
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                        store.inlineLinkBarExpanded = true
+                    }
+                    store.linkFocusRequestID += 1
+                }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(store.connectionState != .connected)
+
+                Divider()
+
+                Button("导出…") {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
+                        store.studioMode = .export
+                    }
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(store.activeProject == nil || store.segments.isEmpty)
+            }
+
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") {
                     store.openSettings(tab: store.settingsTab)

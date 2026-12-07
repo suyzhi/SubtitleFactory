@@ -134,6 +134,7 @@ app = FastAPI(
     description="YouTube 视频转写字幕桌面软件的 API 服务",
     version=VERSION,
     lifespan=lifespan,
+    openapi_url="/openapi.json" if DOCS_ENABLED else None,
     docs_url="/docs" if DOCS_ENABLED else None,
     redoc_url="/redoc" if DOCS_ENABLED else None,
 )
@@ -245,7 +246,7 @@ async def structured_unexpected_error(request: Request, exc: Exception):
     if request.url.path.startswith("/api"):
         return JSONResponse(status_code=500, content={"error": {
             "code": "INTERNAL_ERROR", "message": "本地引擎处理失败",
-            "suggestion": "请重试；若问题持续，请导出脱敏诊断包", "details": {},
+            "suggestion": "请稍后重试；若问题持续，请重启应用后再次尝试", "details": {},
             "recoverable": True,
         }})
     raise exc
@@ -274,12 +275,14 @@ app.include_router(clips.router, dependencies=project_distribution_dependency)
 # ── 根路径 / 健康检查 ──
 @app.get("/")
 def root():
-    return {
+    payload: dict[str, object] = {
         "name": "字幕工厂 API",
         "version": VERSION,
-        "docs": "/docs",
         "distribution": distribution_capabilities().as_dict(),
     }
+    if app.docs_url:
+        payload["docs"] = app.docs_url
+    return payload
 
 @app.get("/api/health")
 def health_check():

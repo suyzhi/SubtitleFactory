@@ -113,18 +113,33 @@ def transcription_models(project_id: Optional[str] = None, language: str = "auto
         audio = _audio_preflight(row["audio_path"] if row else None)
     recommended = _resolve_model("auto", language)
     normalized_language = (language or "auto").lower()
-    if normalized_language in {"", "auto"}:
-        recommendation_reason = "源语言为自动检测，按约定使用 Whisper Small"
+    configured_default = (settings.get("default_model") or "auto").strip()
+    if configured_default and configured_default != "auto" and recommended == configured_default:
+        recommendation_reason = "使用设置中明确选择的默认模型"
+    elif recommended == PARAKEET_MODEL_ID:
+        recommendation_reason = "已就绪的 Parakeet V3 Core ML 与所选欧洲语言匹配"
+    elif recommended == PARAKEET_ONNX_MODEL_ID:
+        recommendation_reason = "已就绪的 Parakeet V3 ONNX 与所选欧洲语言匹配"
     elif recommended in MANAGED_SHERPA_BY_ID:
         recommendation_reason = (
-            f"已下载的 {MANAGED_SHERPA_BY_ID[recommended].name} 与所选语言匹配"
+            f"已就绪的 {MANAGED_SHERPA_BY_ID[recommended].name} 与所选语言匹配"
         )
+    elif recommended in QWEN_ASR_CATALOG_BY_ID:
+        recommendation_reason = (
+            f"已就绪的 {QWEN_ASR_CATALOG_BY_ID[recommended].name} 与所选语言匹配"
+        )
+    elif recommended in WHISPER_CATALOG_BY_ID and recommended != "small":
+        recommendation_reason = (
+            f"已就绪的 {WHISPER_CATALOG_BY_ID[recommended].name} 可直接用于所选语言"
+        )
+    elif normalized_language in {"", "auto"}:
+        recommendation_reason = "源语言为自动检测，推荐通用的 Whisper Small"
     elif recommended == "small":
         recommendation_reason = (
             "没有已下载且匹配所选语言的专用模型，已回退 Whisper Small"
         )
     else:
-        recommendation_reason = "使用设置中明确选择的默认模型"
+        recommendation_reason = "使用当前最匹配的可用模型"
 
     model_items = []
     external_paths_enabled = distribution_capabilities().external_runtime_paths
@@ -142,6 +157,15 @@ def transcription_models(project_id: Optional[str] = None, language: str = "auto
             model_id,
             model_ready=bool(status.get("ready") or model_id != PARAKEET_MODEL_ID),
         )
+        any_runtime_ready = any(bool(rt.get("model_ready")) for rt in runtimes)
+        if any_runtime_ready and not status.get("ready"):
+            status = {
+                **status,
+                "ready": True,
+                "state": "ready",
+                "download_required": False,
+                "error": "",
+            }
         model_items.append(
             {
                 **definition,

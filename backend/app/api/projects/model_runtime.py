@@ -225,6 +225,21 @@ def _runtime_options(
     return result
 
 
+_RUNTIME_PRIORITY = ("external_coreml", "mlx", "coreml", "cpu", FUN_ASR_RUNTIME)
+
+
+def _pick_best_runtime(options: list[dict]) -> str | None:
+    """Choose the best available runtime, preferring already-ready accelerated engines."""
+    rank = {runtime_id: idx for idx, runtime_id in enumerate(_RUNTIME_PRIORITY)}
+    available = [item for item in options if item.get("available")]
+    if not available:
+        return None
+    ready_available = [item for item in available if item.get("model_ready")]
+    pool = ready_available or available
+    pool.sort(key=lambda item: rank.get(str(item.get("id")), len(_RUNTIME_PRIORITY)))
+    return str(pool[0]["id"])
+
+
 def _select_runtime(
     model_id: str,
     requested: str | None,
@@ -248,6 +263,21 @@ def _select_runtime(
         )
     options = _runtime_options(model_id, imported, model_ready)
     allowed = {item["id"]: item for item in options}
+    if selected == "auto":
+        if remembered and remembered in allowed and allowed[remembered].get("available"):
+            return remembered
+        best = _pick_best_runtime(options)
+        if best:
+            return best
+        raise HTTPException(
+            409,
+            detail={
+                "code": "RUNTIME_UNAVAILABLE",
+                "message": "当前模型没有可用的本地运行设备",
+                "model_id": model_id,
+                "runtimes": options,
+            },
+        )
     if not selected:
         raise HTTPException(
             409,

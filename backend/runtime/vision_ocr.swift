@@ -15,6 +15,10 @@ guard let image = NSImage(contentsOf: imageURL),
 let request = VNRecognizeTextRequest()
 request.recognitionLevel = .accurate
 request.usesLanguageCorrection = true
+if #available(macOS 13.0, *) {
+    request.automaticallyDetectsLanguage = true
+}
+request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
 do {
     try handler.perform([request])

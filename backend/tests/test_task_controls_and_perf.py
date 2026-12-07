@@ -1,4 +1,3 @@
-import os
 import subprocess
 import sys
 import tempfile
@@ -110,7 +109,10 @@ class TaskControlsAndPerfTests(unittest.TestCase):
         task_id = tm.create_task("proj-hook", "translate")
         tm.update_task(task_id, status="running", progress=10, message="翻译中")
         called = []
-        hook = lambda: called.append("aborted")
+
+        def hook():
+            called.append("aborted")
+
         tm.register_cancel_hook(task_id, hook)
         tm.cancel_task(task_id)
         self.assertEqual(called, ["aborted"])
@@ -142,7 +144,7 @@ class TaskControlsAndPerfTests(unittest.TestCase):
         self.assertEqual(order, ["download", "extract_audio", "transcribe", "clean", "translate"])
         self.assertEqual(ranges["download"][0], 0.0)
         self.assertEqual(ranges["translate"][1], 100.0)
-        for prev, nxt in zip(order, order[1:]):
+        for prev, nxt in zip(order, order[1:], strict=False):
             self.assertLessEqual(abs(ranges[prev][1] - ranges[nxt][0]), 0.01)
 
         payload = workflow_api._pipeline_stages_payload(order, {"download": "success", "transcribe": "running"})
@@ -234,7 +236,7 @@ class TaskControlsAndPerfTests(unittest.TestCase):
 
             self.assertGreater(len(observed_progress), 10)
             self.assertEqual(observed_progress[-1], 100.0)
-            for earlier, later in zip(observed_progress, observed_progress[1:]):
+            for earlier, later in zip(observed_progress, observed_progress[1:], strict=False):
                 self.assertGreaterEqual(later, earlier, msg=f"Progress dropped in {observed_progress}")
 
     def test_tasks_api_include_logs_and_since_version(self):

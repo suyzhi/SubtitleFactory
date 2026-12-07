@@ -4,6 +4,7 @@
 
 import os
 import time
+from contextlib import nullcontext
 from typing import Optional
 
 from fastapi import APIRouter, Form, HTTPException, Request
@@ -14,6 +15,7 @@ from ...services.cloud_asr import FUN_ASR_MODEL_ID
 from ...services.distribution import require_youtube_feature
 from ...services.local_models import get_imported
 from ...services.parakeet_transcriber import PARAKEET_SUPPORTED_LANGUAGES
+from ...services.sherpa_catalog import MANAGED_SHERPA_BY_ID
 from ...services.subtitle_cleaner import clean_subtitles, undo_last_clean
 from ...services.subtitle_translator import translate_subtitles
 from ...services.transcriber import (
@@ -27,11 +29,42 @@ from .common import (
     get_db,
     get_task_manager,
     run_transcribe_audio,
+    validate_media_url,
 )
 from .media import _do_download, _do_extract_audio
 from .models import _resolve_model, _runtime_ids, _select_runtime
 
 router = APIRouter()
+
+
+def _progress_scope(tm, task_id: str, start: float, end: float):
+    scope_fn = getattr(tm, "progress_scope", None)
+    return scope_fn(task_id, start, end) if callable(scope_fn) else nullcontext()
+
+
+def _validate_model_and_language(model: str, language: str) -> None:
+    if model not in SUPPORTED_TRANSCRIPTION_MODELS and not model.startswith("local:"):
+        raise HTTPException(400, "不支持的转写模型")
+    normalized_language = (language or "auto").strip().lower()
+    if normalized_language in {"", "auto"}:
+        return
+    if model in PARAKEET_MODEL_IDS and normalized_language not in PARAKEET_SUPPORTED_LANGUAGES:
+        raise HTTPException(
+            400,
+            "Parakeet TDT v3 仅支持英语及 25 种欧洲语言，不支持当前所选源语言；请改选自动检测或切换为 Whisper / Qwen3-ASR 等多语言模型",
+        )
+    if model == "distil-large-v3" and normalized_language not in {"en", "english"}:
+        raise HTTPException(
+            400,
+            "Distil-Whisper Large V3 仅支持英语，不支持当前所选源语言；请改选英语或切换为多语言模型",
+        )
+    if model in MANAGED_SHERPA_BY_ID:
+        definition = MANAGED_SHERPA_BY_ID[model]
+        if "*" not in definition.languages and normalized_language not in definition.languages:
+            raise HTTPException(
+                400,
+                f"{definition.name} 不支持当前所选源语言；请改选自动检测或切换为兼容的转写模型",
+            )
 
 
 @router.post("/projects/{project_id}/transcribe")
@@ -47,19 +80,9 @@ def start_transcribe(
     direct_call_sentinel = runtime is not None and not isinstance(runtime, str)
     if not isinstance(runtime, str):
         runtime = None
+    requested_model = model
     model = _resolve_model(model, language)
-    if model not in SUPPORTED_TRANSCRIPTION_MODELS and not model.startswith("local:"):
-        raise HTTPException(400, "不支持的转写模型")
-    normalized_language = (language or "auto").lower()
-    if (
-        model in PARAKEET_MODEL_IDS
-        and normalized_language != "auto"
-        and normalized_language not in PARAKEET_SUPPORTED_LANGUAGES
-    ):
-        raise HTTPException(
-            400,
-            "Parakeet TDT v3 不支持所选源语言；请选择自动检测或英语等欧洲语言",
-        )
+    _validate_model_and_language(model, language)
 
     db = get_db()
     row = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
@@ -86,6 +109,8 @@ def start_transcribe(
     imported = get_imported(model) if model.startswith("local:") else None
     if direct_call_sentinel and not runtime:
         runtime = _runtime_ids(model, imported)[0]
+    elif requested_model == "auto" and not runtime:
+        runtime = "auto"
     runtime = _select_runtime(model, runtime, settings, imported)
     mapping = dict(settings.get("transcription_runtime_by_model") or {})
     mapping[model] = runtime
@@ -123,7 +148,7 @@ def _do_prepared_transcription(
     db.close()
     has_video = bool(row and row["video_path"] and os.path.isfile(row["video_path"]))
     if has_video:
-        with tm.progress_scope(task_id, 0, 12):
+        with _progress_scope(tm, task_id, 0, 12):
             facade_attr("_do_extract_audio", _do_extract_audio)(
                 task_id, project_id, row["video_path"], progress_start=0, progress_end=100
             )
@@ -135,7 +160,7 @@ def _do_prepared_transcription(
         if refreshed and refreshed["audio_path"]:
             audio_path = refreshed["audio_path"]
     transcribe_start = 12 if has_video else 0
-    with tm.progress_scope(task_id, transcribe_start, 100):
+    with _progress_scope(tm, task_id, transcribe_start, 100):
         facade_attr("_do_transcribe", _do_transcribe)(
             task_id, project_id, audio_path, language, model, runtime
         )
@@ -186,10 +211,14 @@ def start_workflow(project_id: str, request: WorkflowRequest):
     video_ready = bool(row["video_path"] and os.path.isfile(row["video_path"]))
     if not video_ready and not source_url:
         raise HTTPException(400, "项目没有可处理的视频或链接")
+    if not video_ready and source_url:
+        source_url = validate_media_url(source_url)
     model = _resolve_model(request.model, request.language)
+    _validate_model_and_language(model, request.language)
     settings = get_app_settings()
     imported = get_imported(model) if model.startswith("local:") else None
-    runtime = _select_runtime(model, request.runtime, settings, imported)
+    requested_runtime = request.runtime or ("auto" if request.model == "auto" else None)
+    runtime = _select_runtime(model, requested_runtime, settings, imported)
     mapping = dict(settings.get("transcription_runtime_by_model") or {})
     mapping[model] = runtime
     save_app_settings({"transcription_runtime_by_model": mapping})
@@ -511,6 +540,7 @@ def _do_workflow(
 def retry_transcription(project_id: str, request: TranscriptionRetryRequest):
     """Explicit retry/fallback confirmation endpoint used by the recovery UI."""
     model = _resolve_model(request.model, request.language)
+    _validate_model_and_language(model, request.language)
     db = get_db()
     row = db.execute("SELECT audio_path FROM projects WHERE id=?", (project_id,)).fetchone()
     db.close()
@@ -521,7 +551,8 @@ def retry_transcription(project_id: str, request: TranscriptionRetryRequest):
         raise HTTPException(400, f"{preflight['error_code']}: {preflight['message']}")
     settings = get_app_settings()
     imported = get_imported(model) if model.startswith("local:") else None
-    runtime = _select_runtime(model, request.runtime, settings, imported)
+    requested_runtime = request.runtime or ("auto" if request.model == "auto" else None)
+    runtime = _select_runtime(model, requested_runtime, settings, imported)
     tm = get_task_manager()
     task_id = tm.create_task(project_id, "transcribe", resource_class="workflow")
     tm.update_task(

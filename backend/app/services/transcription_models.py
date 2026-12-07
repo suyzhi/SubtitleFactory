@@ -120,7 +120,19 @@ def get_transcription_model_status(
     if model_id == FUN_ASR_MODEL_ID:
         return fun_asr_status()
     if model_id in MANAGED_SHERPA_MODEL_IDS:
-        return managed_model_status(model_id)
+        status = managed_model_status(model_id)
+        if model_id in QWEN_ASR_MODEL_IDS:
+            mlx_status = runtime_model_status(model_id, "mlx")
+            if mlx_status.get("model_ready") and not status.get("ready"):
+                return {
+                    **status,
+                    "ready": True,
+                    "source": mlx_status.get("source", "app_download"),
+                    "state": "ready",
+                    "download_required": False,
+                    "error": "",
+                }
+        return status
     if model_id in QWEN_ASR_MODEL_IDS:
         status = runtime_model_status(model_id, "mlx")
         return {
@@ -172,6 +184,58 @@ def get_transcription_model_status(
     }
 
 
+def _recommended_ready_compatible_model(
+    language: str,
+    *,
+    custom_model_path: str | Path | None = None,
+    coreml_model_path: str | Path | None = None,
+    coreml_cli_path: str | Path | None = None,
+) -> str | None:
+    """Prefer already-downloaded compatible local models before falling back to Whisper Small."""
+    normalized = (language or "auto").lower()
+    specialist = recommended_ready_model(normalized)
+    if specialist:
+        return specialist
+
+    def _is_ready(model_id: str) -> bool:
+        try:
+            return bool(
+                get_transcription_model_status(
+                    model_id,
+                    custom_model_path=custom_model_path,
+                    coreml_model_path=coreml_model_path,
+                    coreml_cli_path=coreml_cli_path,
+                ).get("ready")
+            )
+        except Exception:
+            return False
+
+    # European languages: prefer ready Parakeet CoreML / ONNX (and Distil for English).
+    if normalized in PARAKEET_SUPPORTED_LANGUAGES:
+        for candidate in (PARAKEET_MODEL_ID, PARAKEET_ONNX_MODEL_ID):
+            if _is_ready(candidate):
+                return candidate
+        if normalized in {"en", "english"} and _is_ready("distil-large-v3"):
+            return "distil-large-v3"
+
+    # Multilingual local models already on disk (Whisper / Qwen3-ASR / Dolphin).
+    multilingual_candidates = (
+        "small",
+        "large-v3-turbo",
+        "medium",
+        "large-v3",
+        "base",
+        "tiny",
+        "qwen3-asr-0.6b-int8-2026-03-25",
+        "qwen3-asr-1.7b",
+        "dolphin-base-ctc-multi-lang-int8-2025-04-02",
+    )
+    for candidate in multilingual_candidates:
+        if _is_ready(candidate):
+            return candidate
+    return None
+
+
 def resolve_transcription_model(
     model_size: str | None,
     language: str = "auto",
@@ -189,7 +253,13 @@ def resolve_transcription_model(
         candidate = (
             configured
             if configured and configured != "auto"
-            else recommended_ready_model(language) or SAFE_TRANSCRIPTION_MODEL
+            else _recommended_ready_compatible_model(
+                language,
+                custom_model_path=custom_model_path,
+                coreml_model_path=coreml_model_path,
+                coreml_cli_path=coreml_cli_path,
+            )
+            or SAFE_TRANSCRIPTION_MODEL
         )
 
     normalized_language = (language or "auto").lower()

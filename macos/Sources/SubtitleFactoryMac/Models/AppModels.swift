@@ -325,9 +325,14 @@ struct TranscriptionModelInfo: Identifiable, Codable, Hashable {
     let purpose: String?
     let selectedRuntime: String?
     let runtimes: [TranscriptionRuntimeInfo]?
+    let languages: [String]?
+    let languageDescription: String?
+    let state: String?
+    let runtimeError: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, ready, downloadRequired, sizeLabel, purpose, selectedRuntime, runtimes
+        case languages, languageDescription, state, runtimeError
     }
 
     init(from decoder: Decoder) throws {
@@ -340,6 +345,99 @@ struct TranscriptionModelInfo: Identifiable, Codable, Hashable {
         purpose = try c.decodeIfPresent(String.self, forKey: .purpose)
         selectedRuntime = try c.decodeIfPresent(String.self, forKey: .selectedRuntime)
         runtimes = try c.decodeIfPresent([TranscriptionRuntimeInfo].self, forKey: .runtimes)
+        languages = try c.decodeIfPresent([String].self, forKey: .languages)
+        languageDescription = try c.decodeIfPresent(String.self, forKey: .languageDescription)
+        state = try c.decodeIfPresent(String.self, forKey: .state)
+        runtimeError = try c.decodeIfPresent(String.self, forKey: .runtimeError)
+    }
+
+    var effectiveReady: Bool {
+        if ready { return true }
+        return runtimes?.contains(where: { $0.available && $0.modelReady == true }) ?? false
+    }
+
+    var hasAvailableRuntime: Bool {
+        guard let runtimes, !runtimes.isEmpty else { return true }
+        return runtimes.contains(where: \.available)
+    }
+
+    var unavailableReason: String? {
+        if let err = runtimeError, !err.isEmpty { return err }
+        if let firstReason = runtimes?.first(where: { !$0.available })?.reason, !firstReason.isEmpty {
+            return firstReason
+        }
+        return nil
+    }
+
+    /// Apple Silicon priority: external_coreml / coreml / mlx over cpu.
+    static let appleSiliconRuntimePriority: [String] = [
+        "external_coreml", "coreml", "mlx", "cpu"
+    ]
+
+    var preferredReadyRuntimeId: String? {
+        guard let runtimes else { return nil }
+        let readyRuntimes = runtimes.filter { $0.available && $0.modelReady == true }
+        for candidate in Self.appleSiliconRuntimePriority {
+            if let match = readyRuntimes.first(where: { $0.id == candidate }) {
+                return match.id
+            }
+        }
+        return readyRuntimes.first?.id
+    }
+
+    var preferredDownloadRuntimeId: String {
+        guard let runtimes, !runtimes.isEmpty else { return selectedRuntime ?? "cpu" }
+        let availableRuntimes = runtimes.filter(\.available)
+        for candidate in Self.appleSiliconRuntimePriority {
+            if let match = availableRuntimes.first(where: { $0.id == candidate }) {
+                return match.id
+            }
+        }
+        return availableRuntimes.first?.id ?? selectedRuntime ?? runtimes.first?.id ?? "cpu"
+    }
+
+    func bestRuntimeId(remembered: String? = nil) -> String {
+        let availableRuntimes = (runtimes ?? []).filter(\.available)
+        if let remembered, !remembered.isEmpty,
+           availableRuntimes.contains(where: { $0.id == remembered }) {
+            return remembered
+        }
+        if let readyId = preferredReadyRuntimeId {
+            return readyId
+        }
+        if let sel = selectedRuntime, !sel.isEmpty,
+           availableRuntimes.contains(where: { $0.id == sel }) {
+            return sel
+        }
+        return preferredDownloadRuntimeId
+    }
+
+    private static let parakeetLanguages: Set<String> = [
+        "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+        "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk",
+        "sl", "es", "sv", "ru", "uk"
+    ]
+
+    func supportsLanguage(_ languageCode: String) -> Bool {
+        let normalized = languageCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.isEmpty || normalized == "auto" {
+            return true
+        }
+        let shortCode = normalized.split(separator: "-").first.map(String.init) ?? normalized
+        if id.hasPrefix("parakeet") {
+            return Self.parakeetLanguages.contains(shortCode)
+        }
+        if id == "distil-large-v3" {
+            return shortCode == "en"
+        }
+        if let languages, !languages.isEmpty {
+            let lowered = Set(languages.map { $0.lowercased() })
+            if lowered.contains("*") || lowered.contains("all") || lowered.contains("multi") {
+                return true
+            }
+            return lowered.contains(normalized) || lowered.contains(shortCode)
+        }
+        return true
     }
 }
 
@@ -555,6 +653,23 @@ struct PlaylistBatchSummary: Identifiable, Codable, Hashable {
     var isActive: Bool {
         ["pending", "queued", "running"].contains(status) && !isPaused
     }
+
+    /// Accurate integer progress percentage (never rounds 28/29 up to 99% or 100%).
+    var accurateProgressPercent: Int {
+        guard itemCount > 0 else {
+            return Int(floor(min(max(progress, 0), 100)))
+        }
+        if completedCount >= itemCount {
+            return 100
+        }
+        let completedRatio = (Double(completedCount) / Double(itemCount)) * 100.0
+        if !isActive {
+            return min(99, max(0, Int(floor(completedRatio))))
+        }
+        let maxActiveRatio = (Double(completedCount + 1) / Double(itemCount)) * 100.0 - 0.1
+        let clamped = min(max(progress, completedRatio), max(completedRatio, maxActiveRatio))
+        return min(99, max(0, Int(floor(clamped))))
+    }
 }
 
 struct PlaylistBatchItem: Identifiable, Codable, Hashable {
@@ -636,6 +751,21 @@ struct PlaylistBatchDetail: Identifiable, Codable, Hashable {
     let batch: PlaylistBatchSummary
     var items: [PlaylistBatchItem]
     var id: String { batch.id }
+
+    enum CodingKeys: String, CodingKey {
+        case batch, items
+    }
+
+    init(batch: PlaylistBatchSummary, items: [PlaylistBatchItem] = []) {
+        self.batch = batch
+        self.items = items
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        batch = try c.decode(PlaylistBatchSummary.self, forKey: .batch)
+        items = try c.decodeIfPresent([PlaylistBatchItem].self, forKey: .items) ?? []
+    }
 }
 
 struct PlaylistBatchesListResponse: Codable {
@@ -719,6 +849,103 @@ struct SubtitleStyleConfig: Codable, Equatable {
         guard value.isFinite else { return range.lowerBound }
         return min(max(value, range.lowerBound), range.upperBound)
     }
+
+    var signatureKey: String {
+        String(
+            format: "%@|%.1f|%.1f|%.1f|%.2f|%d",
+            overlayMode.rawValue,
+            originalFontSize,
+            translatedFontSize,
+            bottomOffset,
+            backgroundOpacity,
+            enableShadow ? 1 : 0
+        )
+    }
+
+    func toBackendStyleDictionary() -> [String: Any] {
+        let modeValue: String
+        switch overlayMode {
+        case .bilingual: modeValue = "bilingual_original_first"
+        case .original: modeValue = "original_only"
+        case .translated: modeValue = "translated_only"
+        case .off: modeValue = "off"
+        }
+        return [
+            "fontFamily": "PingFang SC",
+            "originalFontSize": originalFontSize,
+            "translatedFontSize": translatedFontSize,
+            "fontSize": originalFontSize,
+            "marginV": bottomOffset,
+            "referenceHeight": 420,
+            "verticalPosition": max(0.0, min(100.0, 100.0 - (bottomOffset / 420.0 * 100.0))),
+            "backgroundOpacity": backgroundOpacity,
+            "backgroundMode": backgroundOpacity > 0.01 ? "black" : "none",
+            "shadow": enableShadow,
+            "overlayMode": overlayMode.rawValue,
+            "mode": modeValue
+        ]
+    }
+
+    static func fromBackendStyleDictionary(_ dict: [String: Any], fallback: SubtitleStyleConfig = SubtitleStyleConfig()) -> SubtitleStyleConfig {
+        func doubleVal(_ key: String) -> Double? {
+            if let d = dict[key] as? Double { return d }
+            if let i = dict[key] as? Int { return Double(i) }
+            if let n = dict[key] as? NSNumber { return n.doubleValue }
+            return nil
+        }
+
+        var mode = fallback.overlayMode
+        if let rawOverlay = dict["overlayMode"] as? String,
+           let parsed = PlayerSubtitleOverlayMode(rawValue: rawOverlay) {
+            mode = parsed
+        } else if let rawMode = dict["mode"] as? String {
+            switch rawMode {
+            case "original_only": mode = .original
+            case "translated_only": mode = .translated
+            case "off": mode = .off
+            case "bilingual_original_first", "bilingual_translated_first": mode = .bilingual
+            default: break
+            }
+        }
+
+        let orig = doubleVal("originalFontSize") ?? doubleVal("fontSize") ?? fallback.originalFontSize
+        let trans = doubleVal("translatedFontSize") ?? fallback.translatedFontSize
+        let offset: Double
+        if let m = doubleVal("marginV") {
+            offset = m
+        } else if let vp = doubleVal("verticalPosition") {
+            offset = max(0, (100.0 - vp) / 100.0 * 420.0)
+        } else {
+            offset = fallback.bottomOffset
+        }
+
+        let opacity: Double
+        if let op = doubleVal("backgroundOpacity") {
+            opacity = op
+        } else if let bgMode = dict["backgroundMode"] as? String {
+            opacity = bgMode == "none" ? 0.0 : fallback.backgroundOpacity
+        } else {
+            opacity = fallback.backgroundOpacity
+        }
+
+        let shadow: Bool
+        if let s = dict["shadow"] as? Bool {
+            shadow = s
+        } else if let n = dict["shadow"] as? NSNumber {
+            shadow = n.boolValue
+        } else {
+            shadow = fallback.enableShadow
+        }
+
+        return SubtitleStyleConfig(
+            overlayMode: mode,
+            originalFontSize: orig,
+            translatedFontSize: trans,
+            bottomOffset: offset,
+            backgroundOpacity: opacity,
+            enableShadow: shadow
+        )
+    }
 }
 
 enum PlayerSubtitleOverlayMode: String, Codable, CaseIterable, Identifiable {
@@ -798,9 +1025,84 @@ struct QualityIssuesResponse: Codable {
     let total: Int
 }
 
+struct QualityFixPreview: Codable, Equatable {
+    let before: String?
+    let after: String?
+}
+
 struct QualityFixResponse: Codable {
     let applied: Bool?
+    let preview: QualityFixPreview?
     let editor: EditorOperationResponse?
+}
+
+enum ToastSeverity: Equatable {
+    case success
+    case error
+    case info
+}
+
+struct ToastBanner: Equatable, Identifiable {
+    let id = UUID()
+    let message: String
+    let severity: ToastSeverity
+}
+
+struct AppSettingsPayload: Codable {
+    var defaultModel: String?
+    var sourceLanguage: String?
+    var translationTargetLanguage: String?
+    var cleanProviderId: String?
+    var translateProviderId: String?
+    var contentProviderId: String?
+    var transcriptionRuntimeByModel: [String: String]?
+}
+
+struct AppSettingsResponse: Codable {
+    let settings: AppSettingsPayload
+}
+
+struct CloudAuthorizationItem: Codable, Hashable {
+    let capability: String
+    let providerId: String?
+    let granted: Bool
+    let disclosureVersion: String?
+
+    enum CodingKeys: String, CodingKey {
+        case capability, providerId, granted, disclosureVersion
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        capability = try c.decodeIfPresent(String.self, forKey: .capability) ?? ""
+        providerId = try c.decodeIfPresent(String.self, forKey: .providerId)
+        if let b = try? c.decode(Bool.self, forKey: .granted) {
+            granted = b
+        } else if let i = try? c.decode(Int.self, forKey: .granted) {
+            granted = i != 0
+        } else {
+            granted = false
+        }
+        disclosureVersion = try c.decodeIfPresent(String.self, forKey: .disclosureVersion)
+    }
+}
+
+struct CloudAuthorizationsResponse: Codable {
+    let authorizations: [CloudAuthorizationItem]
+}
+
+struct CloudConsentRequest: Identifiable {
+    enum ActionKind {
+        case clean(Project)
+        case translate(Project)
+        case workflow(Project)
+    }
+
+    let id = UUID()
+    let title: String
+    let message: String
+    let providerId: String
+    let action: ActionKind
 }
 
 struct AIProviderCard: Identifiable, Codable, Hashable {

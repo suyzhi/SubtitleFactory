@@ -34,7 +34,9 @@ struct UnifiedWindowPolisher: NSViewRepresentable {
             window.titlebarSeparatorStyle = .none
             let immersive = isTheaterMode || isPlayerFullscreen
             window.titlebarAppearsTransparent = immersive
-            window.isMovableByWindowBackground = isTheaterMode && !isPlayerFullscreen
+            // Never enable isMovableByWindowBackground in Theater Mode, otherwise
+            // dragging the timeline scrubber gets hijacked as a window drag.
+            window.isMovableByWindowBackground = false
             nsView.syncFullscreen(isPlayerFullscreen, window: window)
         }
     }
@@ -329,13 +331,16 @@ enum WindowDebugSnapshotter {
                 try? await Task.sleep(nanoseconds: 480_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("12_style_large_font_high_offset.png"))
 
-                // Restore style before normal Theater Mode check
+                // Restore style before normal Theater Mode check (capture 140ms mid-flight + settled)
                 store.subtitleStyle = savedStyle
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                store.studioMode = .subtitles
+                try? await Task.sleep(nanoseconds: 420_000_000)
                 withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
                     store.isTheaterMode = true
                 }
-                try? await Task.sleep(nanoseconds: 480_000_000)
+                try? await Task.sleep(nanoseconds: 140_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("15_midflight_edit_to_theater_140ms.png"))
+                try? await Task.sleep(nanoseconds: 380_000_000)
                 captureWindow(mainWindow, to: outputDir.appendingPathComponent("08_theater_full_window.png"))
 
                 // Active task HUD + quick workflow task controls (running & paused)
@@ -385,6 +390,9 @@ enum WindowDebugSnapshotter {
 
             writeReport(perfLines.joined(separator: "\n") + "\n", to: outputDir.appendingPathComponent("perf_metrics.txt"))
             store.closeActiveProject()
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("16_midflight_studio_to_home_140ms.png"))
+            try? await Task.sleep(nanoseconds: 420_000_000)
             store.shutdown()
             NSApp.terminate(nil)
         }

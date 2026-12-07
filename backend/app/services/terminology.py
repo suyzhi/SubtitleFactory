@@ -42,13 +42,45 @@ def relevant_terms(project_id: str, texts: list[str]) -> list[dict]:
     return result
 
 
-def exact_memory(text: str, source_language: str, target_language: str) -> str | None:
+def term_source_pattern(term: dict) -> re.Pattern[str]:
+    flags = 0 if term.get("case_sensitive") else re.IGNORECASE
+    escaped = re.escape(term["source_text"])
+    if term.get("whole_word"):
+        return re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", flags)
+    return re.compile(escaped, flags)
+
+
+def translation_satisfies_terms(source_text: str, target_text: str, terms: list[dict]) -> bool:
+    """Return True when ``target_text`` respects every active glossary term appearing in ``source_text``."""
+    if not terms:
+        return True
+    for term in terms:
+        if not term_source_pattern(term).search(source_text or ""):
+            continue
+        expected = term["source_text"] if term.get("do_not_translate") else term.get("target_text")
+        if not expected:
+            continue
+        flags = 0 if term.get("case_sensitive") else re.IGNORECASE
+        if not re.search(re.escape(expected), target_text or "", flags):
+            return False
+    return True
+
+
+def exact_memory(
+    text: str,
+    source_language: str,
+    target_language: str,
+    *,
+    confirmed_only: bool = True,
+) -> str | None:
     digest = source_hash(text)
     db = get_db()
     try:
+        confirmed_clause = "AND confirmed = 1" if confirmed_only else ""
         row = db.execute(
-            """SELECT target_text FROM translation_memory
+            f"""SELECT target_text FROM translation_memory
                WHERE source_hash=? AND source_language IN (?, 'auto') AND target_language=?
+               {confirmed_clause}
                ORDER BY confirmed DESC,use_count DESC,updated_at DESC LIMIT 1""",
             (digest, source_language, target_language),
         ).fetchone()

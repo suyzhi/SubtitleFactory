@@ -111,9 +111,14 @@ final class PlayerLayerNSView: NSView {
         presentationSizeObserver?.invalidate()
         presentationSizeObserver = nil
         observedItem = item
-        guard let item else { return }
+        guard let item else {
+            canonicalVideoSize = CGSize(width: 1280, height: 720)
+            return
+        }
         if item.presentationSize.width > 16 && item.presentationSize.height > 16 {
             canonicalVideoSize = item.presentationSize
+        } else {
+            canonicalVideoSize = CGSize(width: 1280, height: 720)
         }
         presentationSizeObserver = item.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
             let size = item.presentationSize
@@ -234,6 +239,7 @@ final class PlayerController: ObservableObject {
     @Published var hudFeedback: PlayerHUDFeedback?
     @Published private(set) var activeSegmentIndex: Int?
     @Published private(set) var compatibilityState: VideoCompatibilityState = .idle
+    @Published private(set) var videoAspectRatio: CGFloat = 16.0 / 9.0
 
     var onIncompatibleVideoDetected: ((URL) -> Void)?
 
@@ -242,12 +248,14 @@ final class PlayerController: ObservableObject {
 
     private var sortedSegments: [SubtitleSegment] = []
     private var loadedURL: URL?
+    private var loadedFileSignature: String?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var isScrubbing = false
     private var hudTask: Task<Void, Never>?
     private var compatibilityTask: Task<Void, Never>?
     private var itemStatusObserver: NSKeyValueObservation?
+    private var itemPresentationSizeObserver: NSKeyValueObservation?
 
     init() {
         let interval = CMTime(seconds: 0.05, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
@@ -291,6 +299,7 @@ final class PlayerController: ObservableObject {
     deinit {
         compatibilityTask?.cancel()
         itemStatusObserver?.invalidate()
+        itemPresentationSizeObserver?.invalidate()
         if let observer = timeObserver {
             player.removeTimeObserver(observer)
         }
@@ -341,16 +350,30 @@ final class PlayerController: ObservableObject {
         return nil
     }
 
+    private static func fileSignature(for url: URL?) -> String? {
+        guard let url else { return nil }
+        guard url.isFileURL else { return url.absoluteString }
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = values?.fileSize ?? -1
+        let mtime = values?.contentModificationDate?.timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(size)|\(mtime)"
+    }
+
     func load(url: URL?) {
-        guard loadedURL != url else { return }
+        let nextSig = Self.fileSignature(for: url)
+        guard loadedURL != url || loadedFileSignature != nextSig else { return }
         compatibilityTask?.cancel()
         compatibilityTask = nil
         itemStatusObserver?.invalidate()
         itemStatusObserver = nil
+        itemPresentationSizeObserver?.invalidate()
+        itemPresentationSizeObserver = nil
 
         loadedURL = url
+        loadedFileSignature = nextSig
         timeModel.currentTime = 0
         timeModel.duration = 0
+        videoAspectRatio = 16.0 / 9.0
         isPlaying = false
         activeSegmentIndex = resolveActiveSegmentIndex(at: 0.015)
         guard let url else {
@@ -360,13 +383,32 @@ final class PlayerController: ObservableObject {
         }
         compatibilityState = .checking
         let item = AVPlayerItem(url: url)
-        itemStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            guard item.status == .failed else { return }
-            let msg = item.error?.localizedDescription ?? "播放器无法打开该视频格式"
+        itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            let status = item.status
+            let dur = item.duration.seconds
+            let pres = item.presentationSize
+            let errMsg = item.error?.localizedDescription ?? "播放器无法打开该视频格式"
             Task { @MainActor [weak self] in
                 guard let self, self.loadedURL == url else { return }
-                self.compatibilityState = .incompatible(msg)
-                self.onIncompatibleVideoDetected?(url)
+                if status == .readyToPlay {
+                    if dur.isFinite && dur > 0 {
+                        self.timeModel.duration = dur
+                    }
+                    if pres.width > 16 && pres.height > 16 {
+                        self.videoAspectRatio = pres.width / pres.height
+                    }
+                } else if status == .failed {
+                    self.compatibilityState = .incompatible(errMsg)
+                    self.onIncompatibleVideoDetected?(url)
+                }
+            }
+        }
+        itemPresentationSizeObserver = item.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
+            let pres = item.presentationSize
+            guard pres.width > 16 && pres.height > 16 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.loadedURL == url else { return }
+                self.videoAspectRatio = pres.width / pres.height
             }
         }
         player.replaceCurrentItem(with: item)
@@ -375,10 +417,12 @@ final class PlayerController: ObservableObject {
             let asset = AVURLAsset(url: url)
             do {
                 let isPlayable = try await asset.load(.isPlayable)
+                let assetDuration = try? await asset.load(.duration)
                 let tracks = try await asset.load(.tracks)
                 if Task.isCancelled { return }
                 let videoTracks = tracks.filter { $0.mediaType == .video }
                 var hasUndecodableVideo = false
+                var detectedAspectRatio: CGFloat?
                 for track in videoTracks {
                     let decodable = try await track.load(.isDecodable)
                     if Task.isCancelled { return }
@@ -386,10 +430,28 @@ final class PlayerController: ObservableObject {
                         hasUndecodableVideo = true
                         break
                     }
+                    if detectedAspectRatio == nil,
+                       let naturalSize = try? await track.load(.naturalSize),
+                       let transform = try? await track.load(.preferredTransform) {
+                        let oriented = naturalSize.applying(transform)
+                        let w = abs(oriented.width)
+                        let h = abs(oriented.height)
+                        if w > 16 && h > 16 {
+                            detectedAspectRatio = w / h
+                        }
+                    }
                 }
+                let durationSeconds = assetDuration?.seconds
+                let finalAspectRatio = detectedAspectRatio
                 let incompatibleDetected = hasUndecodableVideo || (!tracks.isEmpty && !isPlayable)
                 await MainActor.run { [weak self] in
                     guard let self, self.loadedURL == url else { return }
+                    if let durationSeconds, durationSeconds.isFinite && durationSeconds > 0 {
+                        self.timeModel.duration = durationSeconds
+                    }
+                    if let finalAspectRatio {
+                        self.videoAspectRatio = finalAspectRatio
+                    }
                     if incompatibleDetected {
                         self.compatibilityState = .incompatible("当前视频编码（如 VP9 / WebM）不支持 macOS 原生硬件直解")
                         self.onIncompatibleVideoDetected?(url)
@@ -481,17 +543,21 @@ final class PlayerController: ObservableObject {
 struct NativePlayerView: View {
     @ObservedObject var controller: PlayerController
     let videoURL: URL?
+    var isAudioOnly: Bool = false
     let activeSegment: SubtitleSegment?
     @Binding var styleConfig: SubtitleStyleConfig
     let isTheaterMode: Bool
     let isFullscreen: Bool
     let isCompactPreview: Bool
     let cornerRadius: CGFloat
+    let stageWidth: CGFloat
     let videoHeight: CGFloat
     let chromeHeight: CGFloat
     let hideVideoCanvas: Bool
     var activeMediaTask: TaskStatus? = nil
     var latestFailedMediaTask: TaskStatus? = nil
+    var sanitizedFailedError: String? = nil
+    var sanitizedFailedSuggestion: String? = nil
     var fallbackCoverImage: NSImage? = nil
     var onRetryMediaTask: (() -> Void)? = nil
     var onRepairIncompatibleVideo: (() -> Void)? = nil
@@ -529,11 +595,11 @@ struct NativePlayerView: View {
     }
 
     private var stageTopCornerRadius: CGFloat {
-        isImmersive ? 0 : max(cornerRadius, 0)
+        max(cornerRadius, 0)
     }
 
     private var stageBottomCornerRadius: CGFloat {
-        isImmersive ? 0 : (showDockedChrome ? 0 : max(cornerRadius, 0))
+        showDockedChrome ? 0 : max(cornerRadius, 0)
     }
 
     var body: some View {
@@ -542,7 +608,7 @@ struct NativePlayerView: View {
         let revealOpacity = chromeRevealOpacity
         let dividerH = min(2.5, ch)
         let barH = max(ch - dividerH, 0)
-        let outerCorner = isImmersive ? 0 : max(cornerRadius, 0)
+        let outerCorner = max(cornerRadius, 0)
 
         VStack(spacing: 0) {
             videoStageArea
@@ -555,6 +621,7 @@ struct NativePlayerView: View {
                 )
                 .frame(height: dividerH)
                 .opacity(revealOpacity)
+                .transition(.identity)
 
                 transportBar(inImmersiveOverlay: false)
                     .frame(height: 48)
@@ -562,13 +629,14 @@ struct NativePlayerView: View {
                     .clipped()
                     .opacity(revealOpacity)
                     .background(ThemePalette.surface(for: colorScheme))
+                    .transition(.identity)
             }
         }
         .frame(height: vh + ch, alignment: .top)
         .background(isImmersive ? Color.black : ThemePalette.surface(for: colorScheme))
         .clipShape(RoundedRectangle(cornerRadius: outerCorner, style: .continuous))
         .overlay {
-            if !isImmersive {
+            if !isImmersive && outerCorner > 0.5 {
                 RoundedRectangle(cornerRadius: outerCorner, style: .continuous)
                     .strokeBorder(ThemePalette.cardStroke(for: colorScheme), lineWidth: 1)
             }
@@ -580,6 +648,7 @@ struct NativePlayerView: View {
             y: isImmersive ? 0 : 3
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .transaction { $0.animation = nil }
         .onChange(of: isImmersive) { _, entering in
             if entering {
                 wakeImmersiveControls()
@@ -606,7 +675,7 @@ struct NativePlayerView: View {
                     topCornerRadius: stageTopCornerRadius,
                     bottomCornerRadius: stageBottomCornerRadius
                 )
-                .transaction { if !isImmersive { $0.animation = nil } }
+                .transaction { $0.animation = nil }
                 .contentShape(Rectangle())
                 .onTapGesture {
                     NSApp.keyWindow?.makeFirstResponder(nil)
@@ -621,6 +690,25 @@ struct NativePlayerView: View {
                     }
                     if isImmersive {
                         wakeImmersiveControls()
+                    }
+                }
+                .overlay {
+                    if isAudioOnly {
+                        VStack(spacing: isCompactPreview ? 6 : 10) {
+                            Image(systemName: controller.isPlaying ? "waveform.circle.fill" : "waveform.circle")
+                                .font(.system(size: isCompactPreview ? 28 : 46, weight: .light))
+                                .foregroundStyle(ThemePalette.accent.opacity(0.9))
+                                .symbolEffect(.pulse, isActive: controller.isPlaying)
+                            if !isCompactPreview {
+                                Text("纯音频项目")
+                                    .font(.headline)
+                                    .foregroundStyle(.white.opacity(0.9))
+                                Text("支持原生播放、本地语音转写、AI 整理翻译与字幕导出")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.62))
+                            }
+                        }
+                        .allowsHitTesting(false)
                     }
                 }
                 .overlay {
@@ -651,13 +739,26 @@ struct NativePlayerView: View {
         }
         .overlay(alignment: .bottom) {
             if let seg = activeSegment, styleConfig.overlayMode != .off, !hideVideoCanvas {
-                let stageScale = isImmersive ? 1.32 : min(Double(max(videoHeight, 1)) / 380.0, 1.0)
-                let isSmallStage = !isImmersive && videoHeight < 220
+                let safeW = max(stageWidth, 1)
+                let safeH = max(videoHeight, 1)
+                let ar = isAudioOnly ? (16.0 / 9.0) : max(controller.videoAspectRatio, 0.25)
+                let stageAR = safeW / safeH
+                let renderedW = stageAR > ar ? (safeH * ar) : safeW
+                let renderedH = stageAR > ar ? safeH : (safeW / ar)
+                let letterboxBottom = max((safeH - renderedH) * 0.5, 0)
+                let stageScale = isImmersive
+                    ? min(Double(renderedH) / 420.0, 1.45)
+                    : min(Double(renderedH) / 380.0, 1.0)
+                let isSmallStage = !isImmersive && renderedH < 220
+                let horizontalInset: CGFloat = isImmersive
+                    ? min(48, renderedW * 0.08)
+                    : CGFloat(max(8, min(Double(renderedW) * 0.06, 24 * stageScale)))
                 let effectiveBottomOffset: CGFloat = isImmersive
-                    ? min(CGFloat(styleConfig.bottomOffset * 1.32) + (showImmersiveChrome ? 76 : 14), max(videoHeight - 80, 0))
-                    : min(CGFloat(styleConfig.bottomOffset * stageScale), max(videoHeight - (isSmallStage ? 34 : 52), 0))
-                subtitleOverlay(for: seg)
-                    .padding(.horizontal, isImmersive ? 48 : CGFloat(max(10, 24 * stageScale)))
+                    ? min(letterboxBottom + CGFloat(styleConfig.bottomOffset * stageScale) + (showImmersiveChrome ? 76 : 14), max(safeH - 80, 0))
+                    : min(letterboxBottom + CGFloat(styleConfig.bottomOffset * stageScale), max(safeH - (isSmallStage ? 34 : 52), 0))
+                subtitleOverlay(for: seg, renderedHeight: renderedH)
+                    .frame(maxWidth: max(renderedW - horizontalInset * 2, 100))
+                    .padding(.horizontal, horizontalInset)
                     .padding(.bottom, effectiveBottomOffset)
                     .animation(ThemePalette.Spring.snappy, value: showImmersiveChrome)
                     .transaction { if !isImmersive { $0.animation = nil } }
@@ -685,6 +786,7 @@ struct NativePlayerView: View {
                 .buttonStyle(.plain)
                 .padding(7)
                 .opacity(compactPlayAlpha)
+                .accessibilityLabel(controller.isPlaying ? "暂停预览" : "播放预览")
                 .help(controller.isPlaying ? "暂停预览" : "播放预览")
                 .transaction { $0.animation = nil }
             }
@@ -840,6 +942,7 @@ struct NativePlayerView: View {
                     )
                 }
             }
+            .environment(\.colorScheme, .dark)
         } else if case .incompatible(let reason) = controller.compatibilityState {
             ZStack {
                 Color.black.opacity(0.52)
@@ -932,44 +1035,18 @@ struct NativePlayerView: View {
                         ProgressView(value: min(max(task.progress, 0), 100), total: 100)
                             .progressViewStyle(.linear)
                             .tint(task.isPaused ? .orange : ThemePalette.accent)
-                            .frame(width: 260)
-                        Text(task.message.isEmpty ? "正在处理媒体资源…" : task.message)
+                            .frame(width: 240)
+                        Text(task.message.isEmpty ? "正在准备媒体资源…" : task.message)
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.82))
+                            .foregroundStyle(.white.opacity(0.84))
                             .lineLimit(1)
-                        HStack(spacing: 10) {
-                            if let onPauseResumeMediaTask {
-                                Button {
-                                    onPauseResumeMediaTask(task)
-                                } label: {
-                                    Label(task.isPaused ? "继续" : "暂停", systemImage: task.isPaused ? "play.fill" : "pause.fill")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .buttonStyle(.glass)
-                                .tint(task.isPaused ? ThemePalette.accent : nil)
-                                .controlSize(.small)
-                            }
-                            if let onCancelMediaTask {
-                                Button(role: .destructive) {
-                                    onCancelMediaTask(task)
-                                } label: {
-                                    Label("终止", systemImage: "stop.fill")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .buttonStyle(.glass)
-                                .tint(nil)
-                                .controlSize(.small)
-                            }
-                        }
-                        .environment(\.colorScheme, .dark)
-                        .padding(.top, 2)
                     }
                     .padding(.horizontal, 24)
                     .padding(.vertical, 18)
-                    .background(.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.9)
+                            .strokeBorder(.white.opacity(0.18), lineWidth: 0.9)
                     )
                 }
             } else if let failed = latestFailedMediaTask {
@@ -982,12 +1059,12 @@ struct NativePlayerView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 28))
                             .foregroundStyle(.orange)
-                        Text(failed.error ?? (failed.message.isEmpty ? "媒体加载失败" : failed.message))
+                        Text(sanitizedFailedError ?? failed.error ?? (failed.message.isEmpty ? "媒体加载失败" : failed.message))
                             .font(.headline)
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: 360)
-                        if let suggestion = failed.suggestion, !suggestion.isEmpty {
+                        if let suggestion = sanitizedFailedSuggestion, !suggestion.isEmpty {
                             Text(suggestion)
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.75))
@@ -1026,6 +1103,7 @@ struct NativePlayerView: View {
                 }
             }
         }
+        .environment(\.colorScheme, .dark)
     }
 
     private func wakeImmersiveControls() {
@@ -1054,9 +1132,11 @@ struct NativePlayerView: View {
     }
 
     @ViewBuilder
-    private func subtitleOverlay(for seg: SubtitleSegment) -> some View {
-        let stageScale: Double = isImmersive ? 1.32 : min(Double(max(videoHeight, 1)) / 380.0, 1.0)
-        let isSmallStage = !isImmersive && videoHeight < 220
+    private func subtitleOverlay(for seg: SubtitleSegment, renderedHeight: CGFloat) -> some View {
+        let stageScale: Double = isImmersive
+            ? min(Double(max(renderedHeight, 1)) / 420.0, 1.45)
+            : min(Double(max(renderedHeight, 1)) / 380.0, 1.0)
+        let isSmallStage = !isImmersive && renderedHeight < 220
         let origSize: Double = max(styleConfig.originalFontSize * stageScale, 6.5)
         let transSize: Double = max(styleConfig.translatedFontSize * stageScale, 6.0)
         let orig = seg.primaryDisplayText
@@ -1114,6 +1194,7 @@ struct NativePlayerView: View {
             .buttonStyle(.plain)
             .disabled(videoURL == nil)
             .opacity(videoURL == nil ? 0.5 : 1.0)
+            .accessibilityLabel(controller.isPlaying ? "暂停播放" : "开始播放")
             .help(controller.isPlaying ? "暂停 (Space)" : "播放 (Space)")
 
             Button {
@@ -1126,6 +1207,7 @@ struct NativePlayerView: View {
             }
             .buttonStyle(.borderless)
             .disabled(videoURL == nil)
+            .accessibilityLabel("快退 5 秒")
             .help("快退 5 秒 (←，按住 Shift 快退 1 秒)")
 
             Button {
@@ -1138,6 +1220,7 @@ struct NativePlayerView: View {
             }
             .buttonStyle(.borderless)
             .disabled(videoURL == nil)
+            .accessibilityLabel("快进 5 秒")
             .help("快进 5 秒 (→，按住 Shift 快进 1 秒)")
 
             PlayerTimelineScrubberView(
@@ -1169,6 +1252,7 @@ struct NativePlayerView: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .accessibilityLabel("播放倍速")
 
             Menu {
                 ForEach(PlayerSubtitleOverlayMode.allCases) { mode in
@@ -1191,6 +1275,7 @@ struct NativePlayerView: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .accessibilityLabel("切换叠加字幕轨道")
             .help("切换播放器叠加字幕显示")
 
             Button {
@@ -1202,6 +1287,7 @@ struct NativePlayerView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel(controller.isMuted ? "取消静音" : "静音")
             .help(controller.isMuted ? "取消静音 (M)" : "静音 (M)")
 
             if !isFullscreen {
@@ -1216,6 +1302,7 @@ struct NativePlayerView: View {
                         )
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel(isTheaterMode ? "退出剧场模式" : "切换剧场模式")
                 .help(isTheaterMode ? "退出剧场模式 (T)" : "剧场模式 (T)")
             }
 
@@ -1226,6 +1313,7 @@ struct NativePlayerView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel(isFullscreen ? "退出全屏" : "全屏播放")
             .help(isFullscreen ? "退出全屏 (F / Esc)" : "全屏播放 (F)")
         }
         .padding(.horizontal, inImmersiveOverlay ? 16 : 14)

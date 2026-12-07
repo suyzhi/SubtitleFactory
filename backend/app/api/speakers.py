@@ -13,6 +13,7 @@ from ..services.distribution import (
     distribution_capabilities,
     require_external_runtime_paths,
 )
+from ..services.settings_runtime import _redact_local_paths
 from ..services.speaker_models import prepare as prepare_speaker_models
 from ..services.speaker_models import status as speaker_model_status
 from ..utils.task_manager import task_manager
@@ -39,14 +40,14 @@ class CloudAuthorizationRequest(BaseModel):
 
 @router.get("/speaker-models")
 def get_speaker_models():
-    return speaker_model_status()
+    return _redact_local_paths(speaker_model_status())
 
 
 @router.post("/speaker-models/prepare")
 def prepare_managed_speaker_models():
     current = speaker_model_status()
     if current["ready"]:
-        return {"ready": True, **current}
+        return _redact_local_paths({"ready": True, **current})
     task_id = task_manager.create_task(None, "prepare_speaker_models", resource_class="io", max_attempts=3)
     task_manager.run_background(task_id, prepare_speaker_models)
     return {"ready": False, "task_id": task_id}
@@ -132,7 +133,8 @@ def list_cloud_authorizations():
 
 @router.put("/cloud-authorizations/{capability}")
 def set_cloud_authorization(capability: str, request: CloudAuthorizationRequest):
-    if capability not in {"ocr", "speaker", "quality", "content", "transcription"}: raise HTTPException(422, "未知云端能力")
+    if capability not in {"ocr", "speaker", "quality", "content", "transcription", "text_processing"}:
+        raise HTTPException(422, "未知云端能力")
     now = time.strftime("%Y-%m-%d %H:%M:%S"); db = get_db()
     try:
         db.execute("""INSERT INTO cloud_authorizations(capability,provider_id,granted,disclosure_version,granted_at,revoked_at)

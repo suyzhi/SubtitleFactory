@@ -7,6 +7,7 @@
 
 import json
 import logging
+import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,7 +22,13 @@ from .ai_providers import (
 )
 from .editor import SEGMENT_COLUMNS
 from .subtitle_cleaner import AIOutputLengthError, _validate_batch_results
-from .terminology import exact_memory, relevant_terms, remember_translation
+from .terminology import (
+    exact_memory,
+    relevant_terms,
+    remember_translation,
+    term_source_pattern,
+    translation_satisfies_terms,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,27 +55,41 @@ def translate_subtitles(task_id: str, project_id: str, target_language: str = "z
 
     source_language = (project["language"] if project else "auto") or "auto"
     base_revision = int(project["edit_revision"] or 0) if project else 0
+    all_source_texts = [(row["clean_text"] or row["raw_text"] or "") for row in rows]
+    terms = relevant_terms(project_id, all_source_texts)
     prefilled_results = []
     pending_rows = []
     for row in rows:
         source_text = row["clean_text"] if row["clean_text"] else row["raw_text"]
-        remembered = exact_memory(source_text, source_language, target_language)
-        if remembered:
+        remembered = exact_memory(
+            source_text, source_language, target_language, confirmed_only=True
+        )
+        if remembered and translation_satisfies_terms(source_text, remembered, terms):
             prefilled_results.append({"id": str(row["idx"]), "translated_text": remembered})
         else:
             pending_rows.append(row)
 
-    terms = relevant_terms(
-        project_id,
-        [(row["clean_text"] or row["raw_text"] or "") for row in pending_rows],
-    )
     term_instruction = ""
     if terms:
         mappings = [
             f"- {item['source_text']} => {item['source_text'] if item['do_not_translate'] else item['target_text']}"
             for item in terms
         ]
-        term_instruction = "\n\n必须遵循以下项目术语（禁止翻译项保持源词）：\n" + "\n".join(mappings)
+        term_instruction = (
+            "\n\n【强制术语表】当源字幕中出现以下术语时，译文必须逐字完整使用右侧指定的目标译名，"
+            "严禁自行缩写、省略部分汉字、漏翻或改用其他译法（禁止翻译项必须原样保留源词）：\n"
+            + "\n".join(mappings)
+        )
+    terms_fingerprint = [
+        {
+            "source": item["source_text"],
+            "target": item["source_text"] if item["do_not_translate"] else item["target_text"],
+            "do_not_translate": bool(item["do_not_translate"]),
+            "case_sensitive": bool(item["case_sensitive"]),
+            "whole_word": bool(item["whole_word"]),
+        }
+        for item in terms
+    ]
 
     ai = (
         assigned_provider("translate", provider_id, model)
@@ -123,7 +144,18 @@ def translate_subtitles(task_id: str, project_id: str, target_language: str = "z
     def process(current_batch:int,batch:list):
         start=(current_batch-1)*batch_size
         before=all_segments[max(0,start-3):start]; after=all_segments[start+len(batch):start+len(batch)+3]
-        fingerprint=json.dumps({"items":batch,"target_language":target_language,"provider":ai["provider"],"model":ai["model"]},ensure_ascii=False,sort_keys=True)
+        fingerprint=json.dumps(
+            {
+                "items": batch,
+                "target_language": target_language,
+                "provider": ai["provider"],
+                "model": ai["model"],
+                "thinking_enabled": bool(ai.get("thinking_enabled")),
+                "terms": terms_fingerprint,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
         db=get_db();cached=db.execute("SELECT result_json FROM ai_batch_results WHERE project_id=? AND operation='translate' AND input_fingerprint=? AND status='success' ORDER BY updated_at DESC LIMIT 1",(project_id,fingerprint)).fetchone()
         if cached:
             try: result=json.loads(cached['result_json']);db.close();return current_batch,result,None
@@ -131,6 +163,10 @@ def translate_subtitles(task_id: str, project_id: str, target_language: str = "z
         db.execute("INSERT OR REPLACE INTO ai_batch_results (task_id,project_id,operation,batch_index,input_fingerprint,status,result_json,attempts,error,updated_at) VALUES (?,?,?,?,?,'running','[]',0,'',datetime('now','localtime'))",(task_id,project_id,'translate',current_batch,fingerprint));db.commit();db.close()
         try:
             result=_call_llm_translate(batch,system_prompt,ai,before,after,task_id=task_id)
+            if terms:
+                result = _enforce_glossary_adherence(
+                    batch, result, terms, system_prompt, ai, before, after, task_id=task_id
+                )
             db=get_db();db.execute("UPDATE ai_batch_results SET status='success',result_json=?,attempts=3,updated_at=datetime('now','localtime') WHERE task_id=? AND batch_index=?",(json.dumps(result,ensure_ascii=False),task_id,current_batch));db.commit();db.close()
             return current_batch,result,None
         except Exception as exc:
@@ -142,7 +178,7 @@ def translate_subtitles(task_id: str, project_id: str, target_language: str = "z
         for done,future in enumerate(as_completed(futures),1):
             task_manager.checkpoint(task_id); current_batch,result,error=future.result();completed[current_batch]=result
             if error:
-                failed_batches+=1;task_manager.add_log(task_id,'warning','translating',f'第 {current_batch}/{total_batches} 批翻译失败',detail=str(error),suggestion='可重试失败批次')
+                failed_batches+=1;task_manager.add_log(task_id,'warning','translating',f'第 {current_batch}/{total_batches} 批翻译失败',detail=str(error),suggestion='可重新执行 AI 翻译，已完成批次将自动复用缓存')
             task_manager.update_task(task_id,step='translating',progress=5+done/max(total_batches,1)*90,message=f'已完成 {done}/{total_batches} 个翻译批次',details={'target_language':target_language,'total_segments':total,'total_batches':total_batches,'failed_batches':failed_batches,'ai_provider':ai['provider'],'ai_model':ai['model']})
     for index in range(1,total_batches+1): all_results.extend(completed.get(index,[]))
 
@@ -230,6 +266,66 @@ def translate_subtitles(task_id: str, project_id: str, target_language: str = "z
     )
 
     return all_results
+
+
+def _enforce_glossary_adherence(
+    batch: list[dict],
+    results: list[dict],
+    terms: list[dict],
+    system_prompt: str,
+    ai: dict,
+    context_before: list | None = None,
+    context_after: list | None = None,
+    task_id: str | None = None,
+) -> list[dict]:
+    """Ensure every translated line honors active glossary terms via safe fix + one strict retry."""
+    source_by_id = {str(item["id"]): str(item.get("text") or "") for item in batch}
+    normalized = [dict(item) for item in results]
+    missed_batch: list[dict] = []
+    for item in normalized:
+        item_id = str(item.get("id") or "")
+        src = source_by_id.get(item_id, "")
+        tgt = str(item.get("translated_text") or "")
+        if not src:
+            continue
+        # First fix obvious untranslated source words left verbatim when target_text is specified.
+        for term in terms:
+            if term.get("do_not_translate") or not term.get("target_text"):
+                continue
+            pat = term_source_pattern(term)
+            if pat.search(src) and not re.search(
+                re.escape(term["target_text"]),
+                tgt,
+                0 if term.get("case_sensitive") else re.IGNORECASE,
+            ):
+                if pat.search(tgt):
+                    tgt = pat.sub(lambda _m, rep=term["target_text"]: rep, tgt)
+                    item["translated_text"] = tgt
+        if not translation_satisfies_terms(src, tgt, terms):
+            missed_batch.append({"id": item_id, "text": src})
+
+    if not missed_batch:
+        return normalized
+
+    strict_prompt = (
+        system_prompt
+        + "\n\n【二次校验修正】上一轮输出未完整遵循强制术语表。请逐条重新翻译 items，"
+        "确保每条译文都逐字完整包含对应术语表的右侧指定词，禁止简写或漏译。"
+    )
+    try:
+        retried = _call_llm_translate(
+            missed_batch, strict_prompt, ai, context_before, context_after, task_id=task_id
+        )
+        retried_by_id = {str(item["id"]): str(item.get("translated_text") or "") for item in retried}
+        for item in normalized:
+            item_id = str(item.get("id") or "")
+            if item_id in retried_by_id and retried_by_id[item_id]:
+                candidate = retried_by_id[item_id]
+                if translation_satisfies_terms(source_by_id.get(item_id, ""), candidate, terms):
+                    item["translated_text"] = candidate
+    except Exception:
+        logger.debug("[Translator] 术语二次校验重试未成功，保留首次译文", exc_info=True)
+    return normalized
 
 
 def _call_llm_translate(batch: list, system_prompt: str, ai: dict,

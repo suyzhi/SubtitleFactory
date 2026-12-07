@@ -7,11 +7,22 @@
 import logging
 import math
 import os
+import re
 
 from ..utils.config import EXPORTS_DIR
 from ..utils.task_manager import task_manager
 
 logger = logging.getLogger(__name__)
+_CJK_RE = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
+_LATIN_ONLY_DEFAULT_FONTS = frozenset({
+    "arial",
+    "helvetica",
+    "helvetica neue",
+    "inter",
+    "sans-serif",
+    "system-ui",
+    "-apple-system",
+})
 
 
 def _cue_text(value: str) -> str:
@@ -45,7 +56,7 @@ def export_srt(segments: list, output_path: str, bilingual: bool = False,
             else:
                 subtitle_text = f"{translated}\n{text}"
         else:
-            subtitle_text = text
+            subtitle_text = translated if primary_lang == "translated" and translated else text
 
         lines.append(f"{idx}")
         lines.append(f"{start} --> {end}")
@@ -94,7 +105,7 @@ def export_vtt(segments: list, output_path: str, bilingual: bool = False,
             else:
                 subtitle_text = f"{translated}\n{text}"
         else:
-            subtitle_text = text
+            subtitle_text = translated if primary_lang == "translated" and translated else text
 
         lines.append(f"{start} --> {end}")
         lines.append(_cue_text(subtitle_text))
@@ -138,17 +149,32 @@ def export_ass(segments: list, output_path: str, bilingual: bool = False,
     import pysubs2
 
     settings = settings or {}
+    has_cjk = any(
+        _CJK_RE.search(
+            f"{seg.get('clean_text') or seg.get('raw_text') or ''}{seg.get('translated_text') or ''}"
+        )
+        for seg in segments
+    )
     raw_font = str(settings.get("fontFamily") or font_name)
     font_name = raw_font.split(",", 1)[0].strip().strip('"\'') or font_name
     if "," in raw_font:
         from PIL import ImageFont
 
         from .clips import _font_path
-        font_name = ImageFont.truetype(_font_path(raw_font, False), 20).getname()[0]
+        font_name = ImageFont.truetype(_font_path(raw_font, has_cjk), 20).getname()[0]
+    elif has_cjk and font_name.strip().lower() in _LATIN_ONLY_DEFAULT_FONTS:
+        font_name = "PingFang SC"
     font_size = int(settings.get("originalFontSize") or settings.get("fontSize") or font_size)
     secondary_size = int(settings.get("translatedFontSize") or max(8, font_size - 2))
-    play_res_x = max(320, int(settings.get("_play_res_x") or 640))
-    play_res_y = max(320, int(settings.get("_play_res_y") or 360))
+    if settings.get("_play_res_y") is not None:
+        play_res_y = max(320, int(settings["_play_res_y"]))
+        play_res_x = max(320, int(settings.get("_play_res_x") or round(play_res_y * 16 / 9)))
+    elif settings.get("referenceHeight") is not None:
+        play_res_y = max(320, round(float(settings["referenceHeight"])))
+        play_res_x = max(320, int(settings.get("_play_res_x") or round(play_res_y * 16 / 9)))
+    else:
+        play_res_x = max(320, int(settings.get("_play_res_x") or 640))
+        play_res_y = max(320, int(settings.get("_play_res_y") or 360))
     vertical_position = max(0, min(100, float(settings.get("verticalPosition", 88))))
     safe_margin = max(0.03, min(0.15, float(settings.get("_safe_margin_ratio") or 0.03)))
     if settings.get("marginV") is not None:
@@ -158,7 +184,22 @@ def export_ass(segments: list, output_path: str, bilingual: bool = False,
     else:
         margin_vertical = max(round(play_res_y * safe_margin), round((100 - vertical_position) / 100 * play_res_y))
     margin_horizontal = max(20, round(play_res_x * max(safe_margin, (100 - float(settings.get("maxWidth", 94))) / 200)))
-    background_mode = settings.get("backgroundMode", "none")
+    background_mode = str(settings.get("backgroundMode") or "none")
+    raw_opacity = settings.get("backgroundOpacity")
+    box_alpha = 0
+    if raw_opacity is not None:
+        try:
+            opacity_val = max(0.0, min(1.0, float(raw_opacity)))
+        except (TypeError, ValueError):
+            opacity_val = 0.0
+        if opacity_val <= 0.01:
+            background_mode = "none"
+            box_alpha = 255
+        else:
+            if background_mode not in {"black", "white"}:
+                background_mode = "black"
+            # ASS alpha: 0x00 = opaque, 0xFF = fully transparent.
+            box_alpha = max(0, min(255, round((1.0 - opacity_val) * 255)))
     shadow_enabled = bool(settings.get("shadow", True))
 
     def color(value: str, fallback: tuple[int, int, int]):
@@ -175,16 +216,34 @@ def export_ass(segments: list, output_path: str, bilingual: bool = False,
         try: red, green, blue = int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
         except (ValueError, IndexError): red, green, blue = 255, 255, 255
         return f"&H{blue:02X}{green:02X}{red:02X}&"
-    original_override = ass_color(settings.get("originalTextColor") or settings.get("textColor"), "#ffffff")
-    translated_override = ass_color(settings.get("translatedTextColor") or settings.get("textColor"), "#dddddd")
-    box_color = pysubs2.Color(255, 255, 255) if background_mode == "white" else pysubs2.Color(0, 0, 0)
+    primary_override = ass_color(
+        (settings.get("translatedTextColor") if primary_lang == "translated" else settings.get("originalTextColor"))
+        or settings.get("textColor"),
+        "#ffffff",
+    )
+    secondary_override = ass_color(
+        (settings.get("originalTextColor") if primary_lang == "translated" else settings.get("translatedTextColor"))
+        or settings.get("textColor"),
+        "#dddddd",
+    )
+    has_box = background_mode in {"black", "white"}
+    box_color = (
+        pysubs2.Color(255, 255, 255, box_alpha)
+        if background_mode == "white"
+        else pysubs2.Color(0, 0, 0, box_alpha)
+    )
+    outline_color = box_color if has_box else pysubs2.Color(0, 0, 0)
 
     def ass_text(value: str) -> str:
         # SSAEvent.text is the ASS wire representation rather than plain text.
-        # Literal newlines would split a Dialogue record and produce an invalid
-        # file, so normalize every platform newline to the ASS hard-line-break
-        # escape before combining it with style override tags.
-        return str(value or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", r"\N")
+        # Normalize both actual newlines and literal \n escapes to ASS hard line breaks (\N).
+        return (
+            str(value or "")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\n", r"\N")
+            .replace(r"\n", r"\N")
+        )
 
     subs = pysubs2.SSAFile()
     subs.info["PlayResX"] = str(play_res_x)
@@ -194,7 +253,7 @@ def export_ass(segments: list, output_path: str, bilingual: bool = False,
         fontsize=font_size,
         primarycolor=original_color,
         secondarycolor=pysubs2.Color(255, 255, 255),
-        outlinecolor=pysubs2.Color(0, 0, 0),
+        outlinecolor=outline_color,
         backcolor=box_color,
         bold=False,
         italic=False,
@@ -204,8 +263,8 @@ def export_ass(segments: list, output_path: str, bilingual: bool = False,
         scaley=100,
         spacing=0,
         angle=0,
-        borderstyle=3 if background_mode in {"black", "white"} else 1,
-        outline=1.5 if background_mode == "none" else 0,
+        borderstyle=3 if has_box else 1,
+        outline=3.0 if has_box else 1.5,
         shadow=1 if shadow_enabled else 0,
         alignment=pysubs2.Alignment.BOTTOM_CENTER,
         marginl=margin_horizontal,
@@ -220,7 +279,7 @@ def export_ass(segments: list, output_path: str, bilingual: bool = False,
         fontsize=secondary_size,
         primarycolor=translated_color,
         secondarycolor=pysubs2.Color(200, 200, 200),
-        outlinecolor=pysubs2.Color(0, 0, 0),
+        outlinecolor=outline_color,
         backcolor=box_color,
         bold=False,
         italic=False,
@@ -230,8 +289,8 @@ def export_ass(segments: list, output_path: str, bilingual: bool = False,
         scaley=100,
         spacing=0,
         angle=0,
-        borderstyle=3 if background_mode in {"black", "white"} else 1,
-        outline=1.0 if background_mode == "none" else 0,
+        borderstyle=3 if has_box else 1,
+        outline=3.0 if has_box else 1.0,
         shadow=1 if shadow_enabled else 0,
         alignment=pysubs2.Alignment.BOTTOM_CENTER,
         marginl=margin_horizontal,
@@ -250,9 +309,9 @@ def export_ass(segments: list, output_path: str, bilingual: bool = False,
 
         if bilingual and translated:
             if primary_lang == "original":
-                subtitle_text = f"{{\\fs{font_size}\\c{original_override}}}{text}\\N{{\\fs{secondary_size}\\c{translated_override}}}{translated}"
+                subtitle_text = f"{{\\fs{font_size}\\c{primary_override}}}{text}\\N{{\\fs{secondary_size}\\c{secondary_override}}}{translated}"
             else:
-                subtitle_text = f"{{\\fs{secondary_size}\\c{translated_override}}}{translated}\\N{{\\fs{font_size}\\c{original_override}}}{text}"
+                subtitle_text = f"{{\\fs{font_size}\\c{primary_override}}}{translated}\\N{{\\fs{secondary_size}\\c{secondary_override}}}{text}"
         else:
             subtitle_text = translated if primary_lang == "translated" and translated else text
 

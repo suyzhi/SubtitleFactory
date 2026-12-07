@@ -75,6 +75,7 @@ def _burn_with_image_overlays(
     *, task_id: str, ffmpeg_path: Path, video_path: str, output_path: str,
     project_id: str, container: str, video_codec_args: list[str],
     bilingual: bool, style_settings: dict | None,
+    primary_lang: str = "original",
 ):
     metadata = _video_metadata(video_path)
     if not metadata:
@@ -89,10 +90,16 @@ def _burn_with_image_overlays(
         "start": 0.0,
         "end": duration,
     }
+    subtitle_mode = (
+        "bilingual"
+        if bilingual
+        else ("translated" if (primary_lang or "original").lower() == "translated" else "original")
+    )
     layout = {
         "aspect_ratio": "source",
         "composition": "passthrough",
-        "subtitle_mode": "bilingual" if bilingual else "original",
+        "subtitle_mode": subtitle_mode,
+        "primary_language": (primary_lang or "original").lower(),
         "style": style_settings or {},
         "render_size": (width, height),
     }
@@ -130,7 +137,8 @@ def _burn_with_image_overlays(
 def burn_subtitles(task_id: str, video_path: str, subtitle_path: str,
                    output_path: str = None, project_id: str = None,
                    ffmpeg_path: str = None, *, bilingual: bool = False,
-                   style_settings: dict | None = None):
+                   style_settings: dict | None = None,
+                   primary_lang: str = "original"):
     """
     使用 ffmpeg 将字幕硬编码到视频中。
     支持 ASS 和 SRT 字幕。
@@ -168,7 +176,9 @@ def burn_subtitles(task_id: str, video_path: str, subtitle_path: str,
     # 默认开启的内嵌字幕轨。这样 MP4/MKV 导出不会因为环境差异完全失效。
     escaped_path = subtitle_path.replace(":", "\\:").replace("'", "'\\''")
 
-    video_codec_args, video_codec_name = select_h264_encoder_args(ffmpeg.path)
+    video_codec_args, video_codec_name = select_h264_encoder_args(
+        ffmpeg.path, source_video=video_path
+    )
     cmd = [
         str(ffmpeg.path),
         "-i", video_path,
@@ -219,6 +229,7 @@ def burn_subtitles(task_id: str, video_path: str, subtitle_path: str,
                 video_codec_args=video_codec_args,
                 bilingual=bilingual,
                 style_settings=style_settings,
+                primary_lang=primary_lang,
             ) if project_id else None
             if image_result is not None and image_result.returncode == 0:
                 result = image_result

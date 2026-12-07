@@ -24,7 +24,115 @@ _ENCODER_CACHE_LOCK = threading.Lock()
 _OUT_TIME_RE = re.compile(r"^(\d+):(\d+):(\d+(?:\.\d+)?)$")
 
 
-def select_h264_encoder_args(ffmpeg_path: str | Path) -> tuple[list[str], str]:
+def probe_video_bitrate_and_height(
+    media_path: str | Path,
+    ffprobe_path: str | Path | None = None,
+) -> tuple[int, int]:
+    """Return best-effort ``(video_bitrate_bps, height_px)`` for adaptive encoding."""
+    bitrate = 0
+    height = 0
+    path = Path(media_path)
+    if not path.is_file():
+        return 0, 0
+    try:
+        import av
+
+        with av.open(str(path)) as container:
+            vstreams = list(container.streams.video)
+            if vstreams:
+                stream = vstreams[0]
+                height = int(stream.height or 0)
+                if stream.bit_rate and stream.bit_rate > 0:
+                    bitrate = int(stream.bit_rate)
+            if bitrate <= 0 and container.bit_rate and container.bit_rate > 0:
+                bitrate = int(container.bit_rate)
+            if bitrate <= 0 and container.duration and container.duration > 0:
+                dur = float(container.duration / av.time_base)
+                if dur > 0.5:
+                    bitrate = int(path.stat().st_size * 8 / dur)
+    except Exception:
+        pass
+    if bitrate > 0 and height > 0:
+        return bitrate, height
+
+    if ffprobe_path is None:
+        try:
+            from .runtime_diagnostics import resolve_ffprobe_path
+
+            resolved = resolve_ffprobe_path()
+            ffprobe_path = resolved.path if resolved else None
+        except Exception:
+            ffprobe_path = None
+    if ffprobe_path is None or subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
+        return bitrate, height
+    try:
+        res = subprocess.run(
+            [
+                str(ffprobe_path),
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=bit_rate,height:format=bit_rate,size,duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            payload = json.loads(res.stdout)
+            stream = (payload.get("streams") or [{}])[0]
+            fmt = payload.get("format") or {}
+            height = height or int(stream.get("height") or 0)
+            for candidate in (stream.get("bit_rate"), fmt.get("bit_rate")):
+                if candidate and str(candidate).isdigit() and int(candidate) > 0:
+                    bitrate = bitrate or int(candidate)
+            if bitrate <= 0:
+                size = float(fmt.get("size") or 0)
+                dur = float(fmt.get("duration") or 0)
+                if size > 0 and dur > 0.5:
+                    bitrate = int(size * 8 / dur)
+    except Exception:
+        pass
+    return bitrate, height
+
+
+def _adaptive_videotoolbox_bitrate(source_video: str | Path | None) -> str:
+    """Compute a crisp, non-bloated VideoToolbox bitrate from the source video."""
+    if not source_video:
+        return "6M"
+    src_bps, height = probe_video_bitrate_and_height(source_video)
+    if height <= 0 and src_bps <= 0:
+        return "6M"
+    if height > 1440:
+        floor_bps, ceil_bps = 4_000_000, 12_000_000
+    elif height > 1080:
+        floor_bps, ceil_bps = 2_500_000, 8_000_000
+    elif height > 720 or height == 0:
+        floor_bps, ceil_bps = 1_300_000, 6_000_000
+    elif height > 480:
+        floor_bps, ceil_bps = 900_000, 3_500_000
+    else:
+        floor_bps, ceil_bps = 600_000, 2_000_000
+    if src_bps <= 0:
+        target_bps = min(ceil_bps, max(floor_bps, 2_500_000))
+    else:
+        # Preserve sharp hard-burned subtitle edges while preventing 5x file bloat.
+        target_bps = max(floor_bps, min(ceil_bps, int(src_bps * 1.25)))
+    target_kbps = max(400, int(round(target_bps / 1000.0)))
+    return f"{target_kbps}k"
+
+
+def select_h264_encoder_args(
+    ffmpeg_path: str | Path,
+    *,
+    source_video: str | Path | None = None,
+) -> tuple[list[str], str]:
     """Return an encoder configuration supported by the actual binary.
 
     The bundled macOS FFmpeg favors VideoToolbox and does not include libx264,
@@ -39,7 +147,13 @@ def select_h264_encoder_args(ffmpeg_path: str | Path) -> tuple[list[str], str]:
             with _ENCODER_CACHE_LOCK:
                 cached = _ENCODER_CACHE.get(cache_key)
             if cached is not None:
-                return list(cached[0]), cached[1]
+                args, enc = list(cached[0]), cached[1]
+                if enc == "h264_videotoolbox" and source_video is not None:
+                    return (
+                        ["-c:v", "h264_videotoolbox", "-b:v", _adaptive_videotoolbox_bitrate(source_video)],
+                        enc,
+                    )
+                return args, enc
         except OSError:
             cache_key = None
 
@@ -68,6 +182,11 @@ def select_h264_encoder_args(ffmpeg_path: str | Path) -> tuple[list[str], str]:
     if cache_key is not None and encoders:
         with _ENCODER_CACHE_LOCK:
             _ENCODER_CACHE[cache_key] = (list(selected[0]), selected[1])
+    if selected[1] == "h264_videotoolbox" and source_video is not None:
+        return (
+            ["-c:v", "h264_videotoolbox", "-b:v", _adaptive_videotoolbox_bitrate(source_video)],
+            selected[1],
+        )
     return selected
 
 

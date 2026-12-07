@@ -19,6 +19,7 @@ from .model_catalog import (
     prepare_catalog_model,
     resolve_local_model,
 )
+from .transcription_postprocess import split_overlong_segment
 
 _PUNCTUATION_ONLY = re.compile(r"^[\W_]+$", re.UNICODE)
 _EOS_TOKEN_IDS = frozenset({151643, 151645})
@@ -287,6 +288,15 @@ def _decode_qwen_batch(
     return outputs
 
 
+def _emit_split_segments(start: float, end: float, text: str) -> list[QwenMlxSegment]:
+    pieces = split_overlong_segment(start, end, text)
+    return [
+        QwenMlxSegment(start=float(item["start"]), end=float(item["end"]), text=str(item["text"]))
+        for item in pieces
+        if str(item.get("text") or "").strip()
+    ]
+
+
 def _iter_segments(
     task_id: str,
     audio_path: str,
@@ -295,7 +305,7 @@ def _iter_segments(
     vad_path,
     audio_duration: float,
     *,
-    max_speech_seconds: float = 20.0,
+    max_speech_seconds: float = 14.0,
     model_id: str | None = None,
 ) -> Iterator[QwenMlxSegment]:
     if not 5 <= max_speech_seconds <= 30:
@@ -325,7 +335,7 @@ def _iter_segments(
             text = re.sub(r"\s+", " ", str(getattr(result, "text", "") or "")).strip()
             if not text or _PUNCTUATION_ONLY.fullmatch(text):
                 continue
-            yield QwenMlxSegment(start=start, end=end, text=text)
+            yield from _emit_split_segments(start, end, text)
         return
 
     mx = components["mx"]
@@ -362,7 +372,7 @@ def _iter_segments(
             cleaned = re.sub(r"\s+", " ", raw_text).strip()
             if not cleaned or _PUNCTUATION_ONLY.fullmatch(cleaned):
                 continue
-            segments.append(QwenMlxSegment(start=seg_start, end=seg_end, text=cleaned))
+            segments.extend(_emit_split_segments(seg_start, seg_end, cleaned))
         return segments
 
     try:

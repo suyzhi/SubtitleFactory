@@ -8,7 +8,7 @@ import uuid
 
 from fastapi import APIRouter, HTTPException, Query
 
-from ...models.database import init_db, project_to_dict
+from ...models.database import ensure_db_initialized, project_to_dict
 from ...models.schemas import (
     ProjectCreate,
     ProjectGroupUpdate,
@@ -29,6 +29,7 @@ from .common import (
     get_task_manager,
     normalize_youtube_url,
     projects_dir,
+    validate_media_url,
 )
 
 router = APIRouter()
@@ -48,7 +49,7 @@ def list_projects(
     readiness: str = "",
 ):
     """Paginated/searchable project library; defaults preserve the legacy response."""
-    init_db()
+    ensure_db_initialized()
     page = max(1, int(page))
     page_size = max(1, min(200, int(page_size)))
     conditions = [f"p.deleted_at IS {'NOT ' if deleted else ''}NULL"]
@@ -213,15 +214,15 @@ def create_project(req: ProjectCreate):
     """创建新项目"""
     if req.source_type == "youtube":
         require_youtube_feature()
-    init_db()
+    ensure_db_initialized()
     project_id = str(uuid.uuid4())
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     normalize_fn = facade_attr("normalize_youtube_url", normalize_youtube_url)
-    source_url = (
-        normalize_fn(req.source_url or "")
-        if req.source_type == "youtube" and req.source_url
-        else req.source_url
-    )
+    if req.source_type == "youtube" and req.source_url is not None and req.source_url.strip():
+        validated_url = validate_media_url(req.source_url)
+        source_url = normalize_fn(validated_url)
+    else:
+        source_url = req.source_url
     media_mode = "local"
 
     db = get_db()

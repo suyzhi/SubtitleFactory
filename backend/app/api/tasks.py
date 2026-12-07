@@ -20,7 +20,7 @@ def _task_dict(row, *, include_logs: bool = True) -> dict:
     task = dict(row)
     keys = ("details", "logs", "available_actions") if include_logs else ("details", "available_actions")
     for key in keys:
-        fallback = {} if key == "details" else []
+        fallback: dict | list = {} if key == "details" else []
         value = task.get(key)
         if isinstance(value, type(fallback)):
             task[key] = value

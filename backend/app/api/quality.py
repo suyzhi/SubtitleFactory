@@ -75,9 +75,44 @@ def _fix_operation(project_id: str, issue_id: str, expected_revision: int):
             replacement = "\n".join(textwrap.wrap(source, width=42, break_long_words=False, break_on_hyphens=False))
             return SegmentOperationRequest(expected_revision=expected_revision, operation="update_many", items=[SegmentOperationItem(index=issue["idx"], clean_text=replacement)]), {"before": source, "after": replacement}
         if issue["rule_id"] == "number_mismatch":
-            source_numbers = details.get("source", []); target = issue["translated_text"] or ""; cursor = iter(source_numbers)
-            replacement = re.sub(r"\d+(?:[.,]\d+)?", lambda match: str(next(cursor, match.group(0))), target)
-            return SegmentOperationRequest(expected_revision=expected_revision, operation="update_many", items=[SegmentOperationItem(index=issue["idx"], translated_text=replacement)]), {"before": target, "after": replacement}
+            from collections import Counter
+
+            source_numbers = [str(n) for n in (details.get("source") or [])]
+            target = issue["translated_text"] or ""
+            target_numbers = re.findall(r"\d+(?:[.,]\d+)?", target)
+            source_counter = Counter(source_numbers)
+            target_counter = Counter(target_numbers)
+            missing = list((source_counter - target_counter).elements())
+            extra = list((target_counter - source_counter).elements())
+            # Only auto-replace when there is a single unambiguous mismatched number;
+            # never substitute by ordinal position when numbers appear in different order.
+            if len(missing) == 1 and len(extra) == 1 and target_counter[extra[0]] == 1:
+                wrong_val, right_val = extra[0], missing[0]
+                replaced_once = False
+
+                def _replace_match(match: re.Match[str]) -> str:
+                    nonlocal replaced_once
+                    if not replaced_once and match.group(0) == wrong_val:
+                        replaced_once = True
+                        return right_val
+                    return match.group(0)
+
+                replacement = re.sub(r"\d+(?:[.,]\d+)?", _replace_match, target)
+                return (
+                    SegmentOperationRequest(
+                        expected_revision=expected_revision,
+                        operation="update_many",
+                        items=[SegmentOperationItem(index=issue["idx"], translated_text=replacement)],
+                    ),
+                    {"before": target, "after": replacement},
+                )
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "NO_DETERMINISTIC_FIX",
+                    "message": "原文与译文存在多处数字差异或语序不同，请在编辑器中人工核对修改",
+                },
+            )
         if issue["rule_id"] == "duplicate" and issue["idx"] > 1:
             return SegmentOperationRequest(expected_revision=expected_revision, operation="merge", indices=[issue["idx"] - 1, issue["idx"]]), {"before": "两条重复字幕", "after": "合并为一条"}
         if issue["rule_id"] == "empty_text":

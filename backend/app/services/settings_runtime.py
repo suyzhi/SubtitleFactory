@@ -416,13 +416,26 @@ def _fallback_model_status(settings: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         onnx_path = str(Path(MODELS_DIR) / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8")
         onnx_ready = False
+    try:
+        from .transcription_models import get_transcription_model_status
+
+        small_status = get_transcription_model_status("small")
+        small_ready = bool(small_status.get("ready"))
+        small_source = str(small_status.get("source") or "app_managed")
+    except Exception:
+        small_ready = False
+        small_source = "app_managed"
     models = {
         "whisper_small": _runtime_item(
-            ok=True,
-            status="available",
+            ok=small_ready,
+            status="ready" if small_ready else "not_downloaded",
             path=None,
-            source="app_managed",
-            message="Whisper Small 可按需在 App 数据目录中准备",
+            source=small_source,
+            message=(
+                "Whisper Small 已就绪"
+                if small_ready
+                else "Whisper Small 尚未下载，首次使用时可自动准备"
+            ),
         ),
         "parakeet_onnx": _runtime_item(
             ok=onnx_ready,

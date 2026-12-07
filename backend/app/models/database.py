@@ -15,16 +15,30 @@ from ..utils.config import DB_PATH
 from .migrations import run_migrations
 
 _INIT_DB_LOCK = threading.RLock()
-_INITIALIZED_DB_SIGNATURE: tuple[str, int, int] | None = None
+_INITIALIZED_DB_SIGNATURE: tuple[str, int, int, int, int, int, int] | None = None
 
 
-def _current_db_signature() -> tuple[str, int, int] | None:
+def _current_db_signature() -> tuple[str, int, int, int, int, int, int] | None:
     try:
         resolved = Path(DB_PATH).resolve()
         st = resolved.stat()
         if st.st_size <= 0:
             return None
-        return (str(resolved), int(st.st_dev), int(st.st_ino))
+        wal = Path(f"{resolved}-wal")
+        try:
+            wal_st = wal.stat()
+            wal_size, wal_mtime = int(wal_st.st_size), int(wal_st.st_mtime_ns)
+        except OSError:
+            wal_size, wal_mtime = 0, 0
+        return (
+            str(resolved),
+            int(st.st_dev),
+            int(st.st_ino),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+            wal_size,
+            wal_mtime,
+        )
     except OSError:
         return None
 
@@ -42,6 +56,11 @@ def get_db(timeout: float = 30) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def ensure_db_initialized():
+    """Fast idempotent guard for request handlers once the current DB file is initialized."""
+    init_db()
 
 
 def init_db():
@@ -499,8 +518,13 @@ def project_to_dict(row) -> dict:
         from ..security import signed_media_url
         thumbnail_access_url = signed_media_url(thumbnail_url)
 
+    _audio_extensions = {".mp3", ".wav", ".m4a", ".aac", ".flac"}
+    has_local_media = bool(row["video_path"] and os.path.isfile(row["video_path"]))
+    is_audio_only = bool(
+        has_local_media and Path(row["video_path"]).suffix.lower() in _audio_extensions
+    )
     video_url = None
-    if row["video_path"] and os.path.isfile(row["video_path"]):
+    if has_local_media:
         from ..security import signed_media_url
         video_url = signed_media_url(f"/api/projects/{row['id']}/video")
 
@@ -527,6 +551,8 @@ def project_to_dict(row) -> dict:
             _youtube_video_id(row["source_url"])
             if row["source_type"] == "youtube" else None
         ),
-        "video_available": bool(row["video_path"] and os.path.isfile(row["video_path"])),
-        "audio_available": bool(row["audio_path"] and os.path.isfile(row["audio_path"])),
+        "video_available": bool(has_local_media and not is_audio_only),
+        "audio_available": bool(
+            (row["audio_path"] and os.path.isfile(row["audio_path"])) or is_audio_only
+        ),
     }

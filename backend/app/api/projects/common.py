@@ -10,6 +10,7 @@ import wave
 from importlib import import_module
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import HTTPException
 
@@ -46,7 +47,24 @@ from ...utils.task_manager import task_manager as _default_task_manager
 logger = logging.getLogger("app.api.projects")
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac"}
+LOCAL_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def validate_media_url(url: str) -> str:
+    """Reject malformed or non-http(s) URLs upfront with a clear Chinese HTTP 400 error."""
+    cleaned = (url or "").strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise HTTPException(400, "链接格式无效，请输入有效的 http:// 或 https:// 视频链接")
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError as exc:
+        raise HTTPException(400, "链接格式无效，请输入有效的 http:// 或 https:// 视频链接") from exc
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in {"http", "https"} or not host or ("." not in host and host != "localhost"):
+        raise HTTPException(400, "链接格式无效，请输入完整的 http:// 或 https:// 视频链接")
+    return cleaned
 
 
 def facade_attr(name: str, default: Any) -> Any:

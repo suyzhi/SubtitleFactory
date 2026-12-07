@@ -25,7 +25,24 @@ def _cached_playback_info(path: str, *identity: int) -> dict:
     try:
         with av.open(str(path)) as container:
             if not container.streams.video:
-                raise ValueError("视频中没有可用的视频流")
+                audio_streams = list(getattr(container.streams, "audio", []) or [])
+                if not audio_streams:
+                    raise ValueError("视频中没有可用的视频流")
+                astream = audio_streams[0]
+                duration = None
+                if astream.duration is not None and astream.time_base is not None:
+                    duration = float(astream.duration * astream.time_base)
+                elif container.duration is not None:
+                    duration = float(container.duration / av.time_base)
+                if duration is not None and (not math.isfinite(duration) or duration < 0):
+                    duration = None
+                return {
+                    "frame_rate": round(FALLBACK_FRAME_RATE, 6),
+                    "frame_duration": round(1.0 / FALLBACK_FRAME_RATE, 9),
+                    "duration": round(duration, 6) if duration is not None else None,
+                    "frame_rate_reliable": False,
+                    "frame_rate_source": "audio_only",
+                }
             stream = container.streams.video[0]
             rate = None
             try:

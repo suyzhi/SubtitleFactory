@@ -7,6 +7,16 @@ struct StudioInspectorView: View {
 
     let project: Project?
 
+    private struct PendingQualityDeleteFix: Identifiable {
+        let id = UUID()
+        let projectId: String
+        let issueId: String
+        let beforeText: String
+        let afterText: String
+    }
+
+    @State private var pendingQualityDeleteFix: PendingQualityDeleteFix?
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -38,6 +48,7 @@ struct StudioInspectorView: View {
                         .background(ThemePalette.surfaceInset(for: colorScheme), in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("收起任务与工具面板")
                 .help("收起面板")
             }
             .padding(.horizontal, 14)
@@ -69,6 +80,27 @@ struct StudioInspectorView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .layeredCard(cornerRadius: 18)
+        .background(
+            Color.clear
+                .allowsHitTesting(false)
+                .alert(
+                    "确认删除空字幕",
+                    isPresented: Binding(
+                        get: { pendingQualityDeleteFix != nil },
+                        set: { if !$0 { pendingQualityDeleteFix = nil } }
+                    ),
+                    presenting: pendingQualityDeleteFix
+                ) { pending in
+                    Button("确认删除", role: .destructive) {
+                        Task {
+                            await store.fixQualityIssue(projectId: pending.projectId, issueId: pending.issueId)
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: { pending in
+                    Text("\(pending.beforeText)\n\n操作后：\(pending.afterText)")
+                }
+        )
     }
 
     private var emptyProjectPrompt: some View {
@@ -93,8 +125,12 @@ struct StudioInspectorView: View {
 
     @ViewBuilder
     private func workflowTab(_ project: Project) -> some View {
-        let selectedModel = store.models.first(where: { $0.id == store.selectedModelId })
+        let effectiveModel = store.effectiveSelectedModel
         let hasActiveTask = store.activeProjectTasks.contains(where: \.isActive)
+        let isExplicitModelIncompatible: Bool = {
+            guard store.selectedModelId != "auto", let m = effectiveModel else { return false }
+            return !m.supportsLanguage(store.selectedSourceLanguage)
+        }()
 
         VStack(alignment: .leading, spacing: 8) {
             Label("语音转写", systemImage: "waveform")
@@ -106,34 +142,67 @@ struct StudioInspectorView: View {
                     Text("转写模型")
                         .font(.subheadline)
                     Spacer()
-                    Picker("转写模型", selection: $store.selectedModelId) {
+                    Picker("转写模型", selection: Binding(
+                        get: { store.selectedModelId },
+                        set: { newId in
+                            store.selectTranscriptionModel(newId)
+                        }
+                    )) {
                         Text("自动推荐").tag("auto")
                         ForEach(store.models) { model in
-                            Text(model.ready ? model.name : "\(model.name) (未下载)")
+                            Text(model.effectiveReady ? model.name : "\(model.name) (未下载)")
                                 .tag(model.id)
                         }
                     }
                     .labelsHidden()
                     .frame(maxWidth: 176, alignment: .trailing)
-                    .onChange(of: store.selectedModelId) { _, newId in
-                        if let m = store.models.first(where: { $0.id == newId }) {
-                            store.selectedRuntimeId = m.selectedRuntime ?? m.runtimes?.first(where: \.available)?.id ?? ""
-                        }
-                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
 
-                if let runtimes = selectedModel?.runtimes, runtimes.count > 1 {
+                if store.selectedModelId == "auto", let eff = effectiveModel {
+                    Divider().padding(.leading, 12).opacity(0.45)
+
+                    HStack {
+                        Text("当前匹配")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(eff.effectiveReady ? eff.name : "\(eff.name)（待下载）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(eff.effectiveReady ? ThemePalette.accent : .secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                }
+
+                if let runtimes = effectiveModel?.runtimes, !runtimes.isEmpty {
                     Divider().padding(.leading, 12).opacity(0.45)
 
                     HStack {
                         Text("推理引擎")
                             .font(.subheadline)
                         Spacer()
-                        Picker("推理引擎", selection: $store.selectedRuntimeId) {
+                        Picker("推理引擎", selection: Binding(
+                            get: {
+                                if !store.selectedRuntimeId.isEmpty,
+                                   runtimes.contains(where: { $0.id == store.selectedRuntimeId }) {
+                                    return store.selectedRuntimeId
+                                }
+                                return effectiveModel?.bestRuntimeId() ?? runtimes.first?.id ?? ""
+                            },
+                            set: { newRT in
+                                store.selectedRuntimeId = newRT
+                            }
+                        )) {
                             ForEach(runtimes) { rt in
-                                Text(rt.available ? rt.name : "\(rt.name) (不可用)").tag(rt.id)
+                                let suffix: String = {
+                                    if !rt.available { return " (不可用)" }
+                                    if rt.modelReady == true { return " · 已就绪" }
+                                    return ""
+                                }()
+                                Text("\(rt.name)\(suffix)").tag(rt.id)
                             }
                         }
                         .labelsHidden()
@@ -156,6 +225,9 @@ struct StudioInspectorView: View {
                     }
                     .labelsHidden()
                     .fixedSize()
+                    .onChange(of: store.selectedSourceLanguage) { _, newLang in
+                        Task { await store.refreshModels(for: newLang) }
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -190,6 +262,33 @@ struct StudioInspectorView: View {
             }
             .background(insetCardBackground)
 
+            if isExplicitModelIncompatible, let eff = effectiveModel {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                        Text("\(eff.name) 不支持「\(LanguageOption.label(for: store.selectedSourceLanguage))」，建议切回自动推荐或支持多语言的模型。")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Button("切换为自动推荐") {
+                        store.resetToAutoModel()
+                    }
+                    .buttonStyle(.glass)
+                    .tint(nil)
+                    .controlSize(.mini)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.orange.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                )
+            }
+
             if store.enableCleanAfterTranscribe || store.enableTranslateAfterTranscribe {
                 Text("启用自动整理或翻译后，转写完成时会将字幕文本发送至所选 AI 服务处理。")
                     .font(.caption2)
@@ -205,7 +304,7 @@ struct StudioInspectorView: View {
             }
             .buttonStyle(.glassProminent)
             .tint(ThemePalette.accent)
-            .disabled(store.connectionState != .connected || hasActiveTask)
+            .disabled(store.connectionState != .connected || hasActiveTask || isExplicitModelIncompatible)
         }
 
         VStack(alignment: .leading, spacing: 8) {
@@ -227,7 +326,7 @@ struct StudioInspectorView: View {
                     Text("当前服务")
                         .font(.subheadline)
                     Spacer(minLength: 8)
-                    Text(store.activeCleanProviderSummary)
+                    Text(store.activeAIServicesSummary)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -295,11 +394,12 @@ struct StudioInspectorView: View {
                 Button {
                     store.pickAndImportSubtitleFile(for: project)
                 } label: {
-                    Label("导入字幕文件…", systemImage: "square.and.arrow.down")
+                    Label("导入字幕文件…", systemImage: "doc.badge.plus")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.glass)
                 .tint(nil)
+                .accessibilityLabel("导入外挂字幕")
             }
             .padding(12)
             .background(insetCardBackground)
@@ -356,10 +456,13 @@ struct StudioInspectorView: View {
                                     Text(issue.message)
                                         .font(.caption.weight(.medium))
                                 }
-                                if let suggestion = issue.suggestion, !suggestion.isEmpty {
-                                    Text(suggestion)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                if let rawSuggestion = issue.suggestion, !rawSuggestion.isEmpty {
+                                    let cleanSuggestion = store.sanitizeUserFacingMessage(rawSuggestion)
+                                    if !cleanSuggestion.isEmpty {
+                                        Text(cleanSuggestion)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                             Spacer(minLength: 0)
@@ -374,8 +477,21 @@ struct StudioInspectorView: View {
                         HStack(spacing: 8) {
                             Spacer()
                             if issue.supportsDeterministicFix {
-                                Button("自动修复") {
-                                    Task { await store.fixQualityIssue(projectId: project.id, issueId: issue.id) }
+                                Button(issue.ruleId == "empty_text" ? "预览删除…" : "自动修复") {
+                                    if issue.ruleId == "empty_text" {
+                                        Task {
+                                            if let preview = await store.previewQualityIssueFix(projectId: project.id, issueId: issue.id) {
+                                                pendingQualityDeleteFix = PendingQualityDeleteFix(
+                                                    projectId: project.id,
+                                                    issueId: issue.id,
+                                                    beforeText: preview.before ?? "将删除此条空字幕",
+                                                    afterText: preview.after ?? "删除该条，后续字幕自动重新编号"
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        Task { await store.fixQualityIssue(projectId: project.id, issueId: issue.id) }
+                                    }
                                 }
                                 .buttonStyle(.glass)
                                 .tint(nil)
@@ -451,25 +567,25 @@ struct StudioInspectorView: View {
                         }
 
                         if task.status == "failed" || task.status == "partial" {
-                            if let err = task.error, !err.isEmpty, err != task.message {
-                                Text(err)
+                            if let rawErr = task.error, !rawErr.isEmpty, rawErr != task.message {
+                                Text(store.sanitizeUserFacingMessage(rawErr))
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            if let suggestion = task.suggestion, !suggestion.isEmpty {
-                                Text(suggestion)
+                            if let cleanSuggestion = store.sanitizedSuggestion(error: task.error, suggestion: task.suggestion) {
+                                Text(cleanSuggestion)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             if task.status == "failed",
-                               let retryTarget = store.projects.first(where: { $0.id == task.projectId })
-                                ?? (store.activeProject?.id == task.projectId ? store.activeProject : nil) {
+                               (store.findProject(byId: task.projectId) != nil
+                                || store.findPlaylistItem(forProjectId: task.projectId) != nil) {
                                 HStack {
                                     Spacer()
                                     Button("重试") {
-                                        Task { await store.retryTask(task, for: retryTarget) }
+                                        Task { await store.retryGlobalTask(task) }
                                     }
                                     .buttonStyle(.glass)
                                     .tint(nil)
@@ -590,7 +706,7 @@ private struct ModelCatalogRowView: View {
     let isDefault: Bool
     let subtitle: String
     var prepareTask: TaskStatus? = nil
-    var onDownload: (() -> Void)? = nil
+    var onDownload: ((String) -> Void)? = nil
     var onPauseResumeTask: ((String, Bool) -> Void)? = nil
     var onCancelTask: ((String) -> Void)? = nil
     let onSelect: () -> Void
@@ -606,6 +722,26 @@ private struct ModelCatalogRowView: View {
             return "cpu"
         }
         return "waveform"
+    }
+
+    private var availableRuntimes: [TranscriptionRuntimeInfo] {
+        (model.runtimes ?? []).filter(\.available)
+    }
+
+    private var downloadableRuntimes: [TranscriptionRuntimeInfo] {
+        availableRuntimes.filter { $0.modelReady != true && ($0.downloadRequired ?? true) }
+    }
+
+    private var statusBadgeText: String {
+        if !model.hasAvailableRuntime { return "不可用" }
+        if model.effectiveReady { return "已就绪" }
+        return model.downloadRequired ? "需下载" : "可用"
+    }
+
+    private var statusBadgeColor: Color {
+        if !model.hasAvailableRuntime { return .orange }
+        if model.effectiveReady { return .green }
+        return .secondary
     }
 
     var body: some View {
@@ -652,6 +788,7 @@ private struct ModelCatalogRowView: View {
                             .buttonStyle(.glass)
                             .tint(nil)
                             .controlSize(.mini)
+                            .accessibilityLabel(prep.isPaused ? "继续下载模型" : "暂停下载模型")
                             .help(prep.isPaused ? "继续下载" : "暂停下载")
                         }
                         if let onCancelTask {
@@ -664,6 +801,7 @@ private struct ModelCatalogRowView: View {
                             .buttonStyle(.glass)
                             .tint(.red)
                             .controlSize(.mini)
+                            .accessibilityLabel("终止模型下载")
                             .help("终止模型下载")
                         }
                     }
@@ -671,30 +809,70 @@ private struct ModelCatalogRowView: View {
                     .padding(.vertical, 4)
                     .background((prep.isPaused ? Color.orange : ThemePalette.accent).opacity(0.11), in: Capsule())
                 } else {
-                    Text(model.ready ? "已就绪" : (model.downloadRequired ? "需下载" : "可用"))
+                    Text(statusBadgeText)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(model.ready ? .green : .secondary)
+                        .foregroundStyle(statusBadgeColor)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3.5)
-                        .background((model.ready ? Color.green : Color.gray).opacity(0.12), in: Capsule())
+                        .background(statusBadgeColor.opacity(0.12), in: Capsule())
+                        .help(model.unavailableReason ?? "")
 
-                    if !model.ready && model.downloadRequired, let onDownload {
-                        Button("下载", action: onDownload)
+                    if !model.hasAvailableRuntime {
+                        Text("需配置")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .help(model.unavailableReason ?? "当前环境不可用")
+                    } else if !model.effectiveReady && model.downloadRequired, let onDownload {
+                        if downloadableRuntimes.count > 1 {
+                            Menu {
+                                ForEach(downloadableRuntimes) { rt in
+                                    Button("下载 \(rt.name)") {
+                                        onDownload(rt.id)
+                                    }
+                                }
+                            } label: {
+                                Text("下载")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            } primaryAction: {
+                                onDownload(model.preferredDownloadRuntimeId)
+                            }
                             .buttonStyle(.glassProminent)
                             .tint(ThemePalette.accent)
                             .controlSize(.small)
-                    } else if isDefault {
-                        Text("当前默认")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(ThemePalette.accent)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 4.5)
-                            .background(ThemePalette.accent.opacity(0.11), in: Capsule())
+                            .help("默认优先下载 Apple Silicon 加速版本（点击右侧箭头可选运行设备）")
+                        } else {
+                            Button("下载") {
+                                onDownload(model.preferredDownloadRuntimeId)
+                            }
+                            .buttonStyle(.glassProminent)
+                            .tint(ThemePalette.accent)
+                            .controlSize(.small)
+                        }
                     } else {
-                        Button("设为默认", action: onSelect)
+                        if let onDownload,
+                           let accelRT = downloadableRuntimes.first(where: { $0.id == "mlx" || $0.id == "coreml" || $0.id == "external_coreml" }) {
+                            Button("下载 \(accelRT.name)") {
+                                onDownload(accelRT.id)
+                            }
                             .buttonStyle(.glass)
                             .tint(nil)
                             .controlSize(.small)
+                            .help("下载 Apple 芯片硬件加速权重")
+                        }
+
+                        if isDefault {
+                            Text("当前默认")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(ThemePalette.accent)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 4.5)
+                                .background(ThemePalette.accent.opacity(0.11), in: Capsule())
+                        } else {
+                            Button("设为默认", action: onSelect)
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.small)
+                        }
                     }
                 }
             }
@@ -729,7 +907,7 @@ struct NativeSettingsSheet: View {
     }
 
     private var readyModelsCount: Int {
-        store.models.filter(\.ready).count
+        store.models.filter(\.effectiveReady).count
     }
 
     private var configuredProvidersCount: Int {
@@ -737,10 +915,7 @@ struct NativeSettingsSheet: View {
     }
 
     private var activeModelInfo: TranscriptionModelInfo? {
-        if store.selectedModelId == "auto" {
-            return store.models.first(where: { $0.id == store.recommendedModelId })
-        }
-        return store.models.first(where: { $0.id == store.selectedModelId })
+        store.effectiveSelectedModel
     }
 
     private var filteredModels: [TranscriptionModelInfo] {
@@ -748,7 +923,7 @@ struct NativeSettingsSheet: View {
         switch modelFilter {
         case .curated:
             base = store.models.filter { model in
-                model.ready
+                model.effectiveReady
                     || model.id == store.selectedModelId
                     || model.id == store.recommendedModelId
                     || model.name.localizedCaseInsensitiveContains("Parakeet")
@@ -758,7 +933,7 @@ struct NativeSettingsSheet: View {
                     || model.name.localizedCaseInsensitiveContains("Qwen3")
             }
         case .ready:
-            base = store.models.filter(\.ready)
+            base = store.models.filter(\.effectiveReady)
         case .all:
             base = store.models
         }
@@ -783,8 +958,8 @@ struct NativeSettingsSheet: View {
 
     private func modelSortRank(_ model: TranscriptionModelInfo) -> Int {
         if model.id == store.selectedModelId { return 0 }
-        if model.ready && model.id == store.recommendedModelId { return 1 }
-        if model.ready { return 2 }
+        if model.effectiveReady && model.id == store.recommendedModelId { return 1 }
+        if model.effectiveReady { return 2 }
         if model.id == store.recommendedModelId { return 3 }
         return 4
     }
@@ -836,6 +1011,14 @@ struct NativeSettingsSheet: View {
             .background(ThemePalette.canvas(for: colorScheme))
         }
         .frame(width: 860, height: 636)
+        .overlay(alignment: .bottom) {
+            if let toast = store.toastBanner {
+                ToastBannerView(banner: toast)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 16)
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.toastBanner?.id)
         .onAppear {
             if let firstReady = store.aiProviders.first(where: \.hasApiKey) ?? store.aiProviders.first {
                 selectedProviderId = firstReady.providerId
@@ -1045,7 +1228,7 @@ struct NativeSettingsSheet: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
-                            Picker("源语言", selection: $store.selectedSourceLanguage) {
+                            Picker("源语言", selection: $store.defaultSourceLanguage) {
                                 ForEach(LanguageOption.sourceOptions) { opt in
                                     Text(opt.label).tag(opt.code)
                                 }
@@ -1139,16 +1322,43 @@ struct NativeSettingsSheet: View {
                                 .padding(.vertical, 4)
                                 .background(ThemePalette.surfaceInset(for: colorScheme), in: Capsule())
 
-                            Text("\(store.projects.count) 个项目")
+                            let countLabel: String = store.playlistBatches.isEmpty
+                                ? "\(store.projects.count) 个项目"
+                                : "\(store.projects.count) 独立 · \(store.totalActiveProjectsCount) 活跃"
+                            Text(countLabel)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 9.5)
                                 .padding(.vertical, 4)
                                 .background(ThemePalette.surfaceInset(for: colorScheme), in: Capsule())
+                                .help("包含 \(store.projects.count) 个独立项目与 \(store.playlistEpisodesCount) 集播放列表项目")
                         }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
+
+                    if case .error(let errMsg) = store.connectionState {
+                        Divider().padding(.leading, 16).opacity(0.45)
+
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.red)
+                            Text(errMsg)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                            Spacer()
+                            Button("重启引擎") {
+                                store.restartBackend()
+                            }
+                            .buttonStyle(.glass)
+                            .tint(.red)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                    }
 
                     Divider().padding(.leading, 16).opacity(0.45)
 
@@ -1305,12 +1515,34 @@ struct NativeSettingsSheet: View {
                     .padding(.leading, 4)
 
                 if store.aiProviders.isEmpty {
-                    Text("正在读取 AI 服务商列表…")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .layeredCard(cornerRadius: 15)
+                    HStack(spacing: 10) {
+                        if let err = store.aiProvidersLoadError {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                            Text("读取 AI 服务商失败：\(err)")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.red)
+                            Spacer()
+                            Button("重试") {
+                                Task {
+                                    await store.refreshAIProviders()
+                                    loadProviderDrafts()
+                                }
+                            }
+                            .buttonStyle(.glass)
+                            .tint(nil)
+                            .controlSize(.small)
+                        } else {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在读取 AI 服务商列表…")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layeredCard(cornerRadius: 15)
                 } else {
                     let cleanReady = store.aiProviders.first(where: { $0.providerId == store.aiAssignments.cleanProviderId })?.hasApiKey ?? false
                     let transReady = store.aiProviders.first(where: { $0.providerId == store.aiAssignments.translateProviderId })?.hasApiKey ?? false
@@ -1447,11 +1679,28 @@ struct NativeSettingsSheet: View {
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 3)
                                     .background((card.hasApiKey ? Color.green : Color.gray).opacity(0.12), in: Capsule())
+
+                                let testStatus = card.lastTestStatus.lowercased()
+                                if testStatus == "ok" || testStatus == "success" {
+                                    Label("连接正常", systemImage: "checkmark.circle.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.green.opacity(0.12), in: Capsule())
+                                } else if testStatus == "failed" || testStatus == "error" || store.aiProviderTestErrors[card.providerId] != nil {
+                                    Label("测试失败", systemImage: "xmark.circle.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.red.opacity(0.12), in: Capsule())
+                                }
                             }
 
                             Spacer()
 
-                            if card.lastLatencyMs > 0 {
+                            if card.lastLatencyMs > 0 && card.lastTestStatus.lowercased() != "failed" {
                                 Label("\(card.lastLatencyMs) ms", systemImage: "bolt.fill")
                                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(ThemePalette.accent)
@@ -1462,6 +1711,20 @@ struct NativeSettingsSheet: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
+
+                        if let testErr = store.aiProviderTestErrors[card.providerId], !testErr.isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11))
+                                Text(testErr)
+                                    .font(.system(size: 12))
+                                    .lineLimit(2)
+                                Spacer(minLength: 0)
+                            }
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
+                        }
 
                         Divider().padding(.leading, 16).opacity(0.45)
 
@@ -1535,15 +1798,19 @@ struct NativeSettingsSheet: View {
                                 let key = draftApiKey
                                 let thinking = draftThinking
                                 Task {
-                                    _ = await store.saveAIProvider(
+                                    let saved = await store.saveAIProvider(
                                         providerId: pid,
                                         baseUrl: base,
                                         model: mdl,
                                         apiKey: key,
                                         thinkingEnabled: thinking
                                     )
-                                    await store.testAIProvider(providerId: pid)
+                                    guard saved else {
+                                        isTestingAI = false
+                                        return
+                                    }
                                     draftApiKey = ""
+                                    await store.testAIProvider(providerId: pid)
                                     isTestingAI = false
                                 }
                             }
@@ -1684,9 +1951,7 @@ struct NativeSettingsSheet: View {
                         .fixedSize()
                 } else {
                     Button("恢复自动推荐") {
-                        store.selectedModelId = "auto"
-                        store.selectedRuntimeId = ""
-                        store.showToast("已恢复根据硬件自动推荐转写模型")
+                        store.resetToAutoModel()
                     }
                     .buttonStyle(.glass)
                     .tint(nil)
@@ -1725,6 +1990,7 @@ struct NativeSettingsSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清除模型搜索")
                     }
                 }
                 .padding(.horizontal, 11)
@@ -1769,8 +2035,8 @@ struct NativeSettingsSheet: View {
                                 isDefault: store.selectedModelId == model.id,
                                 subtitle: formattedModelSubtitle(model),
                                 prepareTask: store.activeModelPrepareTask(for: model.id),
-                                onDownload: {
-                                    Task { await store.prepareTranscriptionModel(model) }
+                                onDownload: { runtimeId in
+                                    Task { await store.prepareTranscriptionModel(model, runtime: runtimeId) }
                                 },
                                 onPauseResumeTask: { taskId, isPaused in
                                     Task {
@@ -1785,9 +2051,8 @@ struct NativeSettingsSheet: View {
                                     Task { await store.cancelTask(taskId) }
                                 },
                                 onSelect: {
-                                    store.selectedModelId = model.id
-                                    store.selectedRuntimeId = model.selectedRuntime ?? model.runtimes?.first(where: \.available)?.id ?? ""
-                                    store.showToast("已设默认转写模型：\(model.name)")
+                                    store.selectTranscriptionModel(model.id)
+                                    store.showToast("已设默认转写模型：\(model.name)", severity: .success)
                                 }
                             )
 
@@ -1850,8 +2115,8 @@ struct NativeSettingsSheet: View {
                         ("进入或保存行内编辑", ["↩"]),
                         ("退出输入回审片态", ["Esc"]),
                         ("保存当前句精修", ["⌘", "S"]),
-                        ("撤销 / 重做修改", ["⌘", "Z"]),
-                        ("打开设置 / 关闭窗口", ["⌘", ","])
+                        ("撤销 / 重做修改", ["⌘Z", "⇧⌘Z"]),
+                        ("打开设置 / 关闭工作台", ["⌘,", "⌘W"])
                     ]
                 )
             }

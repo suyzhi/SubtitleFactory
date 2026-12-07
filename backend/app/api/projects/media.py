@@ -2,11 +2,10 @@
 字幕工厂 - 视频下载、本地导入、音轨选择、音频提取与媒体文件访问路由
 """
 
-from collections import deque
 import inspect
 import os
 import shutil
-import subprocess
+import subprocess  # noqa: F401
 import time
 import uuid
 from pathlib import Path
@@ -29,8 +28,9 @@ from ...services.playback_info import get_playback_info
 from ...services.runtime_diagnostics import resolve_ffmpeg_path
 from ...services.video_thumbnail import generate_video_thumbnail
 from .common import (
+    AUDIO_EXTENSIONS,
     IMAGE_EXTENSIONS,
-    VIDEO_EXTENSIONS,
+    LOCAL_MEDIA_EXTENSIONS,
     _active_task_conflict,
     _path_is_managed,
     _project_row,
@@ -44,6 +44,7 @@ from .common import (
     normalize_youtube_url,
     projects_dir,
     remove_managed_download_file,
+    validate_media_url,
 )
 from .models import _resolve_model, _select_runtime
 
@@ -60,7 +61,8 @@ def start_download(project_id: str, url: str = Form(...)):
         db.close()
         raise HTTPException(404, "项目不存在")
 
-    normalized_url = facade_attr("normalize_youtube_url", normalize_youtube_url)(url)
+    validated_url = validate_media_url(url)
+    normalized_url = facade_attr("normalize_youtube_url", normalize_youtube_url)(validated_url)
     # 保存规范化 URL，避免 t=110s 等播放定位参数被当作下载范围。
     db.execute(
         "UPDATE projects SET source_url = ?, updated_at = ? WHERE id = ?",
@@ -361,23 +363,30 @@ async def import_local_video(
     os.makedirs(project_dir, exist_ok=True)
 
     extension = os.path.splitext(file.filename or "")[1].lower()
-    if extension not in VIDEO_EXTENSIONS:
+    if extension not in LOCAL_MEDIA_EXTENSIONS:
         db.close()
-        raise HTTPException(400, "不支持的视频格式；请选择 MP4、MKV、MOV、WebM 或 AVI")
-    video_filename = f"local_video{extension}"
+        raise HTTPException(
+            400,
+            "不支持的媒体格式；请选择 MP4、MKV、MOV、WebM、AVI、MP3、WAV、M4A、AAC 或 FLAC",
+        )
+    is_audio = extension in AUDIO_EXTENSIONS
+    video_filename = f"local_audio{extension}" if is_audio else f"local_video{extension}"
     video_path = os.path.join(project_dir, video_filename)
 
     with open(video_path, "wb") as f:
         while chunk := await file.read(1024 * 1024):
             f.write(chunk)
 
-    # 封面提取失败不影响视频导入；数据库会清空旧封面并回退默认图标。
-    thumb_fn = facade_attr("generate_video_thumbnail", generate_video_thumbnail)
-    try:
-        thumbnail_path = thumb_fn(video_path, project_dir)
-    except Exception as exc:
-        get_logger().warning("[API] 本地视频封面提取异常，继续导入: %s", exc, exc_info=True)
+    # 封面提取失败不影响视频导入；纯音频导入直接跳过封面提取。
+    if is_audio:
         thumbnail_path = None
+    else:
+        thumb_fn = facade_attr("generate_video_thumbnail", generate_video_thumbnail)
+        try:
+            thumbnail_path = thumb_fn(video_path, project_dir)
+        except Exception as exc:
+            get_logger().warning("[API] 本地视频封面提取异常，继续导入: %s", exc, exc_info=True)
+            thumbnail_path = None
 
     # 更新项目
     db.execute(
@@ -387,7 +396,7 @@ async def import_local_video(
            WHERE id = ?""",
         (
             video_path,
-            file.filename or "本地视频",
+            file.filename or ("本地音频" if is_audio else "本地视频"),
             thumbnail_path,
             time.strftime("%Y-%m-%d %H:%M:%S"),
             project_id,
@@ -396,9 +405,9 @@ async def import_local_video(
     db.commit()
     db.close()
 
-    get_logger().info(f"[API] 导入本地视频: {video_path}")
+    get_logger().info(f"[API] 导入本地媒体: {video_path}")
     result = {
-        "message": "本地视频导入成功",
+        "message": "本地音频导入成功" if is_audio else "本地视频导入成功",
         "video_path": video_path,
         "thumbnail_url": f"/api/projects/{project_id}/thumbnail" if thumbnail_path else None,
     }
@@ -406,7 +415,8 @@ async def import_local_video(
         resolved_model = _resolve_model(model, language)
         settings = get_app_settings()
         imported = get_imported(resolved_model) if resolved_model.startswith("local:") else None
-        selected_runtime = _select_runtime(resolved_model, runtime, settings, imported)
+        requested_runtime = runtime or ("auto" if model == "auto" else None)
+        selected_runtime = _select_runtime(resolved_model, requested_runtime, settings, imported)
         tm = get_task_manager()
         task_id = tm.create_task(project_id, "workflow")
         tm.update_task(
@@ -669,6 +679,12 @@ def ensure_playable_video(project_id: str):
         }
 
     ext = Path(video_path).suffix.lower()
+    if ext in AUDIO_EXTENSIONS:
+        return {
+            "already_playable": True,
+            "video_path": video_path,
+            "message": "音频已是原生兼容格式",
+        }
     if ext in {".mp4", ".mov", ".m4v"}:
         try:
             with av.open(video_path) as container:
@@ -722,7 +738,9 @@ def _do_transcode_playable_video(task_id: str, project_id: str):
 
     total_duration = probe_media_duration(source_path)
 
-    encoder_args, encoder_name = select_h264_encoder_args(ffmpeg.path)
+    encoder_args, encoder_name = select_h264_encoder_args(
+        ffmpeg.path, source_video=source_path
+    )
     stem = source_path.stem
     if "-h264-" in stem:
         stem = stem.split("-h264-", 1)[0]
@@ -825,7 +843,7 @@ def get_video_file(project_id: str):
         if row and row["video_path"]
         else None
     )
-    if not path or not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
+    if not path or not path.is_file() or path.suffix.lower() not in LOCAL_MEDIA_EXTENSIONS:
         raise HTTPException(404, "视频文件不存在")
     return FileResponse(path)
 

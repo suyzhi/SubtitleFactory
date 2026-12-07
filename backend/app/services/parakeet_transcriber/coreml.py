@@ -494,7 +494,7 @@ class _CoreMLDaemonSession:
                 except queue.Empty:
                     if proc.poll() is not None:
                         detail = "\n".join(lines[-10:]) or f"退出码 {proc.returncode}"
-                        raise RuntimeError(f"Parakeet Core ML 常驻进程意外退出：{detail}")
+                        raise RuntimeError(f"Parakeet Core ML 常驻进程意外退出：{detail}") from None
                     continue
                 if item is self._eof_sentinel:
                     self.reader_done = True

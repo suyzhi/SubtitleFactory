@@ -55,6 +55,7 @@ struct MainSplitView: View {
     @State private var heroPortal: HeroPortalState?
     @State private var heroTask: Task<Void, Never>?
     @State private var isTaskHudCollapsed: Bool = false
+    @State private var showHomeTasksPopover: Bool = false
 
     private var isImmersivePlayer: Bool {
         store.isPlayerFullscreen || store.isTheaterMode
@@ -66,10 +67,11 @@ struct MainSplitView: View {
                 (isImmersivePlayer ? Color.black : ThemePalette.canvas(for: colorScheme))
                     .ignoresSafeArea()
 
-                LibraryHomeView()
+                let isLibraryInteractive = displayedProject == nil && !isStudioPresented && !isHeroFlightActive
+                LibraryHomeView(isInteractive: isLibraryInteractive)
                     .scaleEffect(isStudioPresented ? 0.972 : 1.0)
                     .opacity(isStudioPresented ? 0.0 : 1.0)
-                    .allowsHitTesting(displayedProject == nil && !isStudioPresented && !isHeroFlightActive)
+                    .allowsHitTesting(isLibraryInteractive)
 
                 if let project = displayedProject {
                     ProjectStudioView(
@@ -134,17 +136,8 @@ struct MainSplitView: View {
         }
         .overlay(alignment: .bottom) {
             VStack(spacing: 10) {
-                if let toast = store.toastMessage {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(ThemePalette.accent)
-                        Text(toast)
-                            .font(.system(size: 13, weight: .medium))
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .glassEffect(.regular, in: .capsule)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                if let toast = store.toastBanner {
+                    ToastBannerView(banner: toast)
                 }
 
                 if !isImmersivePlayer, let hudTask = store.prominentBannerTask {
@@ -153,21 +146,29 @@ struct MainSplitView: View {
                         projectTitle: hudTask.projectId.isEmpty ? nil : store.projectTitle(for: hudTask.projectId),
                         activeCount: store.activeTasksCount,
                         isCollapsed: $isTaskHudCollapsed,
+                        showTasksPopover: $showHomeTasksPopover,
                         isViewingTargetProject: !hudTask.projectId.isEmpty && store.activeProject?.id == hudTask.projectId,
+                        sanitizedMessage: store.sanitizeUserFacingMessage(
+                            hudTask.isFailed
+                                ? (hudTask.error ?? (hudTask.message.isEmpty ? "任务执行失败" : hudTask.message))
+                                : (hudTask.message.isEmpty ? "正在处理后台任务…" : hudTask.message)
+                        ),
                         onOpenProject: { store.openTaskProject(hudTask) },
                         onOpenTaskDrawer: {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
-                                store.inspectorTab = .tasks
-                                store.inspectorVisible = true
+                            if store.activeProject != nil {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                                    store.inspectorTab = .tasks
+                                    store.inspectorVisible = true
+                                }
+                            } else {
+                                showHomeTasksPopover.toggle()
                             }
                         },
                         onPause: { Task { await store.pauseTask(hudTask.id) } },
                         onResume: { Task { await store.resumeTask(hudTask.id) } },
                         onCancel: { Task { await store.cancelTask(hudTask.id) } },
                         onRetry: {
-                            if let proj = store.projects.first(where: { $0.id == hudTask.projectId }) ?? store.activeProject {
-                                Task { await store.retryTask(hudTask, for: proj) }
-                            }
+                            Task { await store.retryGlobalTask(hudTask) }
                         },
                         onDismiss: { store.dismissTaskBanner(hudTask.id) }
                     )
@@ -189,7 +190,31 @@ struct MainSplitView: View {
                 .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
         }
-        .animation(.spring(response: 0.34, dampingFraction: 0.82), value: store.toastMessage)
+        // Keep the root cloud-consent alert on a dedicated sibling background anchor using modern
+        // SwiftUI `.alert(_:isPresented:presenting:)` so it never shadows descendant alerts in
+        // `LibraryHomeView` or `InspectorPanelView` on macOS 26.
+        .background(
+            Color.clear
+                .allowsHitTesting(false)
+                .alert(
+                    store.pendingCloudConsent?.title ?? "云端 AI 字幕处理授权",
+                    isPresented: Binding(
+                        get: { store.pendingCloudConsent != nil },
+                        set: { if !$0 { store.cancelPendingCloudConsent() } }
+                    ),
+                    presenting: store.pendingCloudConsent
+                ) { req in
+                    Button("授权并继续") {
+                        Task { await store.confirmPendingCloudConsent(req) }
+                    }
+                    Button("取消", role: .cancel) {
+                        store.cancelPendingCloudConsent()
+                    }
+                } message: { req in
+                    Text(req.message)
+                }
+        )
+        .animation(.spring(response: 0.34, dampingFraction: 0.82), value: store.toastBanner?.id)
         .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.prominentBannerTask?.id)
     }
 
@@ -201,13 +226,17 @@ struct MainSplitView: View {
 
     private func fallbackStudioVideoRect(in size: CGSize) -> CGRect {
         let pad: CGFloat = 16
-        let usableW = max(size.width - pad * 2, 680)
-        let leftW = max((usableW - 16) * 0.54, 340)
-        return CGRect(x: pad, y: pad + 58, width: leftW, height: leftW * (9.0 / 16.0))
+        let inspectorW: CGFloat = store.inspectorVisible ? (316 + 16) : 0
+        let usableW = max(size.width - pad * 2 - inspectorW, 640)
+        let defaultLeftW = floor((usableW - 16) * 0.55)
+        let maxVideoH = max(size.height - pad * 2 - 44 - 14 - 50.5 - 14 - 196, 180)
+        let leftW = max(min(defaultLeftW, floor(maxVideoH * 16.0 / 9.0)), 360)
+        return CGRect(x: pad, y: pad + 44 + 14, width: leftW, height: leftW * (9.0 / 16.0))
     }
 
     private func startHeroOpen(for project: Project, in containerSize: CGSize) {
         heroTask?.cancel()
+        NSApp.keyWindow?.makeFirstResponder(nil)
         let startRect = geometryTracker.coverFrames[project.id] ?? defaultCenterCardRect(in: containerSize)
         let isList = store.compactListMode
         let cachedThumb = store.cachedThumbnailImage(for: project)
@@ -253,6 +282,7 @@ struct MainSplitView: View {
             try? await Task.sleep(nanoseconds: 390_000_000)
             guard !Task.isCancelled else { return }
             isHeroFlightActive = false
+            NSApp.keyWindow?.makeFirstResponder(nil)
             withAnimation(.easeOut(duration: 0.12)) {
                 heroPortal?.opacity = 0
             }
@@ -266,6 +296,7 @@ struct MainSplitView: View {
 
     private func startHeroClose(for project: Project, in containerSize: CGSize) {
         heroTask?.cancel()
+        NSApp.keyWindow?.makeFirstResponder(nil)
         let startRect = geometryTracker.studioVideoRect.width > 10
             ? geometryTracker.studioVideoRect
             : fallbackStudioVideoRect(in: containerSize)
@@ -306,6 +337,7 @@ struct MainSplitView: View {
                 heroPortal = nil
                 isHeroFlightActive = false
                 displayedProject = nil
+                store.finishClosingProject()
             }
         } else {
             let fallbackDest = CGRect(
@@ -329,6 +361,7 @@ struct MainSplitView: View {
                 store.heroHiddenProjectId = nil
                 isHeroFlightActive = false
                 displayedProject = nil
+                store.finishClosingProject()
             }
         }
     }
@@ -396,6 +429,7 @@ struct MainSplitView: View {
                     Label("任务与工具", systemImage: "sidebar.right")
                         .foregroundStyle(store.inspectorVisible ? ThemePalette.accent : .primary)
                 }
+                .accessibilityLabel(store.inspectorVisible ? "收起任务与工具面板" : "展开任务与工具面板")
                 .help("展开或收起转写与 AI 工具面板")
             }
         } else {
@@ -474,6 +508,7 @@ struct MainSplitView: View {
             Image(systemName: store.appearanceMode == .light ? "moon" : "sun.max")
                 .contentTransition(.symbolEffect(.replace))
         }
+        .accessibilityLabel(store.appearanceMode == .light ? "切换暗色外观" : "切换亮色外观")
         .help(store.appearanceMode == .light ? "切换到暗色外观" : "切换到亮色外观")
     }
 
@@ -483,18 +518,22 @@ struct MainSplitView: View {
         } label: {
             Image(systemName: "gearshape")
         }
+        .accessibilityLabel("打开设置")
         .help("应用与引擎设置")
     }
 }
 
 private struct LiveTaskActivityHUD: View {
+    @EnvironmentObject private var store: BackendStore
     @Environment(\.colorScheme) private var colorScheme
 
     let task: TaskStatus
     let projectTitle: String?
     let activeCount: Int
     @Binding var isCollapsed: Bool
+    @Binding var showTasksPopover: Bool
     let isViewingTargetProject: Bool
+    let sanitizedMessage: String
     let onOpenProject: () -> Void
     let onOpenTaskDrawer: () -> Void
     let onPause: () -> Void
@@ -560,6 +599,7 @@ private struct LiveTaskActivityHUD: View {
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("展开任务详情")
                 .help("展开任务详情")
             }
             .padding(.horizontal, 14)
@@ -610,6 +650,9 @@ private struct LiveTaskActivityHUD: View {
                                     .padding(.vertical, 2)
                                     .background(ThemePalette.accent.opacity(0.12), in: Capsule())
                                     .buttonStyle(.plain)
+                                    .popover(isPresented: $showTasksPopover, arrowEdge: .top) {
+                                        homeTasksPopoverContent
+                                    }
                             }
                         }
 
@@ -683,6 +726,7 @@ private struct LiveTaskActivityHUD: View {
                                     .background(ThemePalette.surfaceInset(for: colorScheme), in: Circle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("关闭错误提示")
                             .help("关闭错误提示")
                         }
 
@@ -711,6 +755,7 @@ private struct LiveTaskActivityHUD: View {
                                     .background(ThemePalette.surfaceInset(for: colorScheme), in: Circle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("收起任务浮条")
                             .help("收起为紧凑浮条")
                         }
                     }
@@ -796,10 +841,116 @@ private struct LiveTaskActivityHUD: View {
     }
 
     private var statusDescription: String? {
+        if !sanitizedMessage.isEmpty {
+            return sanitizedMessage
+        }
         if task.isFailed {
             return task.error ?? (task.message.isEmpty ? "任务执行失败" : task.message)
         }
         return task.message.isEmpty ? "正在处理后台任务…" : task.message
+    }
+
+    private var homeTasksPopoverContent: some View {
+        let items = Array(store.globalTasks.filter { $0.isActive || $0.isFailed }.prefix(12))
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("后台任务列表")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+                Text("\(store.activeTasksCount) 运行中")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Divider().opacity(0.45)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(items) { item in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.typeTitle)
+                                        .font(.caption.weight(.semibold))
+                                    if !item.projectId.isEmpty {
+                                        Text(store.projectTitle(for: item.projectId))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                if item.isActive {
+                                    ProgressView(value: min(max(item.progress, 0), 100), total: 100)
+                                        .progressViewStyle(.linear)
+                                        .tint(item.isPaused ? .orange : ThemePalette.accent)
+                                } else if let err = item.error ?? (item.message.isEmpty ? nil : item.message) {
+                                    Text(store.sanitizeUserFacingMessage(err))
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 6)
+                            if item.isActive {
+                                Text("\(Int(item.progress.rounded()))%")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(item.isPaused ? .orange : ThemePalette.accent)
+                                Button {
+                                    Task {
+                                        if item.isPaused {
+                                            await store.resumeTask(item.id)
+                                        } else {
+                                            await store.pauseTask(item.id)
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: item.isPaused ? "play.fill" : "pause.fill")
+                                        .font(.system(size: 10))
+                                }
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.mini)
+                                .accessibilityLabel(item.isPaused ? "继续任务" : "暂停任务")
+
+                                Button(role: .destructive) {
+                                    Task { await store.cancelTask(item.id) }
+                                } label: {
+                                    Image(systemName: "stop.fill")
+                                        .font(.system(size: 9.5))
+                                }
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.mini)
+                                .accessibilityLabel("终止任务")
+                            } else if item.isFailed {
+                                Button("重试") {
+                                    showTasksPopover = false
+                                    Task { await store.retryGlobalTask(item) }
+                                }
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.mini)
+                            }
+                            if !item.projectId.isEmpty, store.findProject(byId: item.projectId) != nil {
+                                Button("打开") {
+                                    showTasksPopover = false
+                                    store.openTaskProject(item)
+                                }
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.mini)
+                            }
+                        }
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(ThemePalette.canvas(for: colorScheme))
+                        )
+                    }
+                }
+            }
+            .frame(maxHeight: 280)
+        }
+        .padding(14)
+        .frame(width: 380)
     }
 
     private func stageIcon(for status: String) -> String {

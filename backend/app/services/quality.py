@@ -7,6 +7,7 @@ import json
 import re
 import time
 import uuid
+from collections import Counter
 
 from ..models.database import get_db
 
@@ -21,6 +22,72 @@ DEFAULT_RULES = {
 }
 
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
+_PROPER_NOUN_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9-]{2,})(?![A-Za-z0-9_])")
+_COMMON_CAPITALIZED_WORDS = frozenset({
+    "about", "above", "across", "actually", "after", "again", "against", "all",
+    "almost", "along", "already", "also", "although", "always", "and", "another",
+    "any", "anything", "are", "around", "back", "basically", "because", "been",
+    "before", "behind", "being", "below", "best", "better", "between", "beyond",
+    "big", "both", "building", "but", "call", "can", "check", "come", "consider",
+    "could", "creating", "did", "didn", "does", "doesn", "don", "done", "down",
+    "during", "each", "especially", "essentially", "even", "ever", "every",
+    "everything", "few", "finally", "find", "first", "following", "for",
+    "fortunately", "four", "from", "furthermore", "get", "give", "going", "good",
+    "got", "great", "had", "has", "have", "hello", "her", "here", "hers", "hey",
+    "him", "his", "how", "however", "imagine", "importantly", "instead", "into",
+    "isn", "its", "just", "keep", "know", "last", "let", "lets", "like", "look",
+    "made", "make", "many", "may", "maybe", "meanwhile", "might", "more",
+    "moreover", "most", "much", "must", "need", "never", "new", "next", "nine",
+    "nor", "not", "nothing", "notice", "now", "off", "often", "okay", "old",
+    "once", "one", "only", "onto", "other", "otherwise", "our", "ours", "out",
+    "over", "overall", "perhaps", "please", "really", "remember", "right", "run",
+    "running", "said", "say", "second", "see", "seven", "shall", "she", "should",
+    "simply", "since", "six", "some", "something", "sometimes", "sorry",
+    "specifically", "start", "still", "stop", "such", "suppose", "sure", "take",
+    "tell", "ten", "than", "thank", "thanks", "that", "the", "their", "them",
+    "then", "there", "therefore", "these", "they", "think", "third", "this",
+    "those", "though", "three", "through", "today", "tomorrow", "too", "took",
+    "two", "under", "unfortunately", "unless", "until", "use", "used", "using",
+    "usually", "very", "wait", "want", "was", "wasn", "watch", "welcome", "well",
+    "were", "weren", "what", "when", "where", "whether", "which", "while", "who",
+    "whom", "whose", "why", "will", "with", "within", "without", "won", "work",
+    "would", "yeah", "yes", "yesterday", "yet", "you", "your", "yours",
+})
+
+
+def _extract_proper_nouns(text: str) -> list[str]:
+    """Return likely proper nouns/acronyms while skipping common sentence-initial words."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _PROPER_NOUN_RE.finditer(text):
+        word = match.group(1)
+        lowered = word.casefold()
+        if lowered in seen or lowered in _COMMON_CAPITALIZED_WORDS:
+            continue
+        is_special_case = (
+            word.isupper()
+            or any(ch.isupper() for ch in word[1:])
+            or any(ch.isdigit() or ch == "-" for ch in word)
+        )
+        prefix = text[: match.start()].rstrip()
+        at_sentence_start = not prefix or prefix[-1] in ".!?。！？…\"'”’([{"
+        if at_sentence_start and not is_special_case:
+            # Skip ordinary title-cased sentence openers unless it appears capitalized again mid-sentence.
+            mid_sentence_again = any(
+                m.start() > match.start()
+                and text[: m.start()].rstrip()
+                and text[: m.start()].rstrip()[-1] not in ".!?。！？…\"'”’([{"
+                for m in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(word)}(?![A-Za-z0-9_])", text)
+            )
+            if not mid_sentence_again:
+                continue
+        seen.add(lowered)
+        found.append(word)
+    return found
+
+
+def _contains_ascii_term(text: str, term: str, *, flags: int = 0) -> bool:
+    return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", text or "", flags))
 
 
 def _text(row) -> str:
@@ -113,21 +180,34 @@ def evaluate(project_id: str, configuration: dict | None = None) -> list[dict]:
             issues.append(_issue("missing_translation", row, "info", "译文为空", "翻译或确认无需译文"))
         source_numbers = _NUMBER_RE.findall(text)
         target_numbers = _NUMBER_RE.findall(translation)
-        if translation and source_numbers != target_numbers:
-            issues.append(_issue("number_mismatch", row, "warning", "原文与译文数字不一致", "核对数字", {"source": source_numbers, "target": target_numbers}))
+        if translation and Counter(source_numbers) != Counter(target_numbers):
+            issues.append(_issue("number_mismatch", row, "warning", "原文与译文数字不一致", "核对并修正译文中的数字", {"source": source_numbers, "target": target_numbers}))
         if translation:
             source_has_end = bool(re.search(r"[.!?。！？…][\"'’”）)]?$", text))
             target_has_end = bool(re.search(r"[.!?。！？…][\"'’”）)]?$", translation))
             if source_has_end != target_has_end:
                 issues.append(_issue("punctuation", row, "info", "原文与译文句末标点不一致", "核对句末标点"))
-            missing_names = [name for name in re.findall(r"(?<![.\w])[A-Z][A-Za-z0-9-]{2,}", text)
-                             if name.casefold() not in known_terms and not re.search(rf"\b{re.escape(name)}\b", translation)]
+            missing_names = [
+                name
+                for name in _extract_proper_nouns(text)
+                if name.casefold() not in known_terms
+                and not _contains_ascii_term(translation, name, flags=re.IGNORECASE)
+            ]
             if missing_names:
-                issues.append(_issue("proper_noun", row, "info", f"专有名词可能未保持一致：{', '.join(missing_names[:3])}", "加入术语表或核对译名", {"names": missing_names}))
+                issues.append(
+                    _issue(
+                        "proper_noun",
+                        row,
+                        "info",
+                        f"专有名词可能未保持一致：{', '.join(missing_names[:3])}",
+                        "请核对译名，并在编辑器中直接修改字幕文本",
+                        {"names": missing_names},
+                    )
+                )
         for source, source_pattern, expected, expected_pattern in compiled_terms:
             if source_pattern.search(text):
                 if expected and expected_pattern is not None and not expected_pattern.search(translation):
-                    issues.append(_issue("glossary", row, "warning", f"术语“{source}”未使用“{expected}”", "按术语表修正", {"source": source, "expected": expected}))
+                    issues.append(_issue("glossary", row, "warning", f"术语“{source}”未使用“{expected}”", "请在编辑器中核对并修改译文", {"source": source, "expected": expected}))
         previous, previous_text = row, text
     return issues
 

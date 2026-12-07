@@ -130,3 +130,47 @@ extension View {
         modifier(InteractiveLayeredCardModifier(cornerRadius: cornerRadius, isHovered: isHovered))
     }
 }
+
+struct ToastBannerView: View {
+    let banner: ToastBanner
+
+    private var iconName: String {
+        switch banner.severity {
+        case .success: return "checkmark.circle.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        case .info: return "info.circle.fill"
+        }
+    }
+
+    private var iconColor: Color {
+        switch banner.severity {
+        case .success: return .green
+        case .error: return .red
+        case .info: return ThemePalette.accent
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: iconName)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(iconColor)
+            Text(banner.message)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 560)
+        .glassEffect(.regular, in: .capsule)
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    banner.severity == .error ? Color.red.opacity(0.35) : Color.clear,
+                    lineWidth: 1
+                )
+        )
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+}

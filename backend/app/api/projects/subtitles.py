@@ -24,6 +24,7 @@ from ...services.subtitle_importer import parse_subtitle
 from ...services.transcription_results import candidate_result
 from ...services.video_renderer import burn_subtitles
 from .common import (
+    AUDIO_EXTENSIONS,
     _active_task_conflict,
     _project_row,
     exports_dir,
@@ -206,6 +207,7 @@ def _do_video_export(
     fmt: str,
     bilingual: bool,
     style_settings: dict | None,
+    primary_lang: str = "original",
 ):
     tm = get_task_manager()
     row = _project_row(project_id)
@@ -261,6 +263,7 @@ def _do_video_export(
             project_id,
             bilingual=bilingual,
             style_settings=style_settings,
+            primary_lang=primary_lang,
         )
     stages["render_video"] = "success"
     tm.update_task(
@@ -337,6 +340,8 @@ def export_subtitles(project_id: str, req: ExportRequest):
             row["source_type"] != "youtube" or not row["source_url"]
         ):
             raise HTTPException(400, "视频文件不存在，且项目没有可重新下载的链接")
+        if row["video_path"] and Path(row["video_path"]).suffix.lower() in AUDIO_EXTENSIONS:
+            raise HTTPException(400, "纯音频项目不支持压制硬字幕视频，请导出 SRT、VTT 或 ASS 字幕")
 
         # 先导出 ASS 字幕
         ass_path = get_subtitle_path(project_id, "ass")
@@ -356,6 +361,7 @@ def export_subtitles(project_id: str, req: ExportRequest):
             details={
                 "format": fmt,
                 "bilingual": bilingual,
+                "primary_language": req.primary_language,
                 "style": style_settings or {},
             },
         )
@@ -369,6 +375,7 @@ def export_subtitles(project_id: str, req: ExportRequest):
             fmt,
             bilingual,
             style_settings,
+            req.primary_language,
         )
         return {"task_id": task_id, "message": f"{fmt.upper()} 视频导出任务已创建"}
     else:

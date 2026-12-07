@@ -254,7 +254,9 @@ def render_batch(task_id: str, project: dict[str, Any], jobs: list[dict[str, Any
         raise ClipError("短片渲染缺少 FFmpeg", error_code="DOWNLOAD_RUNTIME_MISSING")
     output_root = Path(exports_dir) / "clips" / project["id"]
     output_root.mkdir(parents=True, exist_ok=True)
-    video_codec_args, video_codec_name = select_h264_encoder_args(ffmpeg.path)
+    video_codec_args, video_codec_name = select_h264_encoder_args(
+        ffmpeg.path, source_video=video_path
+    )
     successes: list[str] = []
     failures: list[str] = []
     for position, job in enumerate(jobs, 1):

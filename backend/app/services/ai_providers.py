@@ -126,10 +126,20 @@ def get_provider(provider_id: str, include_secret: bool = True) -> dict:
     row = db.execute("SELECT * FROM ai_provider_configs WHERE provider_id=?", (provider_id,)).fetchone(); db.close()
     if not row: raise ValueError("AI 供应商不存在")
     result = dict(row)
+    preset = PRESETS.get(provider_id, {})
+    result.update(
+        {
+            "name": preset.get("name", provider_id),
+            "models": preset.get("models", []),
+            "supports_thinking": bool(preset.get("supports_thinking")),
+        }
+    )
+    result["enabled"] = bool(result.get("enabled"))
     result["thinking_enabled"] = bool(result.get("thinking_enabled"))
     result["api_key"] = get_secret(f"provider:{provider_id}", result.get("api_key", ""))
+    result["has_api_key"] = bool(result["api_key"])
     if not include_secret:
-        result["has_api_key"] = bool(result["api_key"]); result["api_key"] = ""
+        result["api_key"] = ""
     return result
 
 

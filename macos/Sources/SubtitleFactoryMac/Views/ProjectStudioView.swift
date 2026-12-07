@@ -61,6 +61,7 @@ private struct AnimatablePlayerContainer<Content: View>: View, Animatable {
     var chromeHeight: CGFloat
     var cornerRadius: CGFloat
     @ViewBuilder let content: (
+        _ stageWidth: CGFloat,
         _ videoHeight: CGFloat,
         _ chromeHeight: CGFloat,
         _ cornerRadius: CGFloat
@@ -94,7 +95,7 @@ private struct AnimatablePlayerContainer<Content: View>: View, Animatable {
         let vh = max(videoHeight, 1)
         let ch = max(chromeHeight, 0)
         let cr = max(cornerRadius, 0)
-        content(vh, ch, cr)
+        content(w, vh, ch, cr)
             .frame(width: w, height: vh + ch)
             .offset(x: x, y: y)
     }
@@ -119,12 +120,17 @@ struct ProjectStudioView: View {
     @State private var draftTranslatedText: String = ""
     @State private var quickOriginalText: String = ""
     @State private var quickTranslatedText: String = ""
+    @State private var quickEditLoadedSegmentKey: String? = nil
+    @State private var quickEditBaselineOriginal: String = ""
+    @State private var quickEditBaselineTranslated: String = ""
     @State private var autoFollowPlayback: Bool = true
     @State private var showReplaceBar: Bool = false
     @State private var replaceSearchText: String = ""
     @State private var replaceTargetText: String = ""
     @State private var replaceMatchCase: Bool = false
     @State private var exportBilingual: Bool = true
+    @State private var lastRowTapIndex: Int?
+    @State private var lastRowTapTime: CFAbsoluteTime = 0
 
     private var activeSegment: SubtitleSegment? {
         if let idx = playerController.activeSegmentIndex, let seg = segmentMap[idx] {
@@ -140,9 +146,17 @@ struct ProjectStudioView: View {
         return activeSegment ?? store.segments.first
     }
 
+    private func quickEditKey(for seg: SubtitleSegment) -> String {
+        "\(seg.projectId):\(seg.id):\(seg.index)"
+    }
+
     private var isQuickEditDirty: Bool {
-        guard let seg = focusedSegment else { return false }
-        return quickOriginalText != seg.primaryDisplayText || quickTranslatedText != seg.translatedText
+        guard let seg = focusedSegment,
+              quickEditLoadedSegmentKey == quickEditKey(for: seg) else {
+            return false
+        }
+        return quickOriginalText != quickEditBaselineOriginal
+            || quickTranslatedText != quickEditBaselineTranslated
     }
 
     private var filteredSegments: [SubtitleSegment] {
@@ -240,21 +254,30 @@ struct ProjectStudioView: View {
                         videoHeight: playerGeo.videoHeight,
                         chromeHeight: playerGeo.chromeHeight,
                         cornerRadius: playerGeo.cornerRadius
-                    ) { animatedVideoH, animatedChromeH, animatedCornerRadius in
+                    ) { animatedStageW, animatedVideoH, animatedChromeH, animatedCornerRadius in
                         NativePlayerView(
                             controller: playerController,
                             videoURL: store.videoPlaybackURL(for: project),
+                            isAudioOnly: !project.videoAvailable && project.audioAvailable,
                             activeSegment: (store.studioMode == .style || store.studioMode == .export) ? previewStyleSegment : activeSegment,
                             styleConfig: $store.subtitleStyle,
                             isTheaterMode: store.isTheaterMode,
                             isFullscreen: store.isPlayerFullscreen,
                             isCompactPreview: isCompact,
                             cornerRadius: animatedCornerRadius,
+                            stageWidth: animatedStageW,
                             videoHeight: animatedVideoH,
                             chromeHeight: animatedChromeH,
                             hideVideoCanvas: hidePlayerForHeroTransition,
                             activeMediaTask: activeMediaTask,
                             latestFailedMediaTask: latestFailedMediaTask,
+                            sanitizedFailedError: latestFailedMediaTask.flatMap { task in
+                                let raw = task.error ?? task.message
+                                return raw.isEmpty ? nil : store.sanitizeUserFacingMessage(raw)
+                            },
+                            sanitizedFailedSuggestion: latestFailedMediaTask.flatMap { task in
+                                store.sanitizedSuggestion(error: task.error, suggestion: task.suggestion)
+                            },
                             fallbackCoverImage: store.cachedThumbnailImage(for: project),
                             onRetryMediaTask: {
                                 if let failed = latestFailedMediaTask {
@@ -281,7 +304,7 @@ struct ProjectStudioView: View {
                             onToggleTheater: toggleTheaterMode,
                             onToggleFullscreen: togglePlayerFullscreen
                         )
-                        .transaction { if !isImmersivePlayer { $0.animation = nil } }
+                        .transaction { $0.animation = nil }
                     }
                     .animation(.spring(response: 0.34, dampingFraction: 1.0), value: layoutStateSignature)
                 }
@@ -290,6 +313,14 @@ struct ProjectStudioView: View {
             .background(isImmersivePlayer ? Color.black : ThemePalette.canvas(for: colorScheme))
         }
         .onAppear {
+            // Clear any hidden Library Home field editor (e.g. cold-launch auto-focused search bar)
+            // so Space plays video and Cmd+W returns to Home instead of targeting hidden views.
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            DispatchQueue.main.async {
+                if editingIndex == nil {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                }
+            }
             playerController.onIncompatibleVideoDetected = { _ in
                 Task { @MainActor in
                     let target = store.activeProject ?? project
@@ -308,10 +339,24 @@ struct ProjectStudioView: View {
             shortcutMonitor.stop()
             playerController.pause()
         }
+        .onChange(of: store.activeProject) { _, nextActive in
+            // Stop playback immediately on project close rather than waiting for hero-close completion.
+            if nextActive == nil || nextActive?.id != project.id {
+                playerController.pause()
+            }
+        }
+        .onChange(of: store.studioMode) { _, nextMode in
+            if nextMode == .export {
+                exportBilingual = (store.subtitleStyle.overlayMode == .bilingual)
+            }
+        }
         .onChange(of: project.id) { _, _ in
             editingIndex = nil
             selectedIndex = nil
             inlineFocusedField = nil
+            quickEditLoadedSegmentKey = nil
+            quickEditBaselineOriginal = ""
+            quickEditBaselineTranslated = ""
             playerController.onIncompatibleVideoDetected = { _ in
                 Task { @MainActor in
                     let target = store.activeProject ?? project
@@ -332,7 +377,13 @@ struct ProjectStudioView: View {
         .onChange(of: store.segments) { _, _ in
             rebuildSegmentCaches()
             playerController.updateSegments(store.segments)
-            syncQuickEditToCurrentFocus(force: true)
+            // Always sync on initial load, newly populated transcription, or when focus changes;
+            // only skip overwriting if the user has genuinely modified the currently loaded segment.
+            let targetKey = focusedSegment.map { quickEditKey(for: $0) }
+            let needsSync = targetKey == nil || quickEditLoadedSegmentKey != targetKey || !isQuickEditDirty
+            if needsSync {
+                syncQuickEditToCurrentFocus(force: true)
+            }
         }
         .onChange(of: store.subtitleSearchQuery) { _, _ in
             rebuildSegmentCaches()
@@ -378,6 +429,17 @@ struct ProjectStudioView: View {
         return max(canvasSize.width - pad * 2 - inspectorW, 640)
     }
 
+    private func subtitlesLeftColumnWidth(in canvasSize: CGSize) -> CGFloat {
+        let pad: CGFloat = 16
+        let contentW = studioContentWidth(in: canvasSize)
+        let defaultLeftW = floor((contentW - 16) * 0.55)
+        // Reserve enough vertical space below the player so quickEditCard never clips at 680pt min window height.
+        let minQuickEditH: CGFloat = 196
+        let maxVideoH = max(canvasSize.height - pad * 2 - 44 - 14 - 50.5 - 14 - minQuickEditH, 180)
+        let heightConstrainedW = floor(maxVideoH * 16.0 / 9.0)
+        return max(min(defaultLeftW, heightConstrainedW), 360)
+    }
+
     private func computePlayerGeometry(in canvasSize: CGSize) -> StudioPlayerGeometry {
         if store.isPlayerFullscreen || store.isTheaterMode {
             return StudioPlayerGeometry(
@@ -395,7 +457,7 @@ struct ProjectStudioView: View {
 
         switch store.studioMode {
         case .subtitles:
-            let leftColW = floor((contentW - 16) * 0.55)
+            let leftColW = subtitlesLeftColumnWidth(in: canvasSize)
             let videoH = leftColW * 9.0 / 16.0
             return StudioPlayerGeometry(
                 x: pad,
@@ -463,8 +525,7 @@ struct ProjectStudioView: View {
     }
 
     private func standardEditorWorkspace(canvasSize: CGSize) -> some View {
-        let contentW = studioContentWidth(in: canvasSize)
-        let leftColW = floor((contentW - 16) * 0.55)
+        let leftColW = subtitlesLeftColumnWidth(in: canvasSize)
         let playerH = leftColW * 9.0 / 16.0 + 50.5
 
         return HStack(alignment: .top, spacing: 16) {
@@ -476,8 +537,7 @@ struct ProjectStudioView: View {
                     .frame(width: leftColW, height: playerH)
 
                 quickEditCard
-
-                Spacer(minLength: 0)
+                    .frame(maxHeight: .infinity, alignment: .top)
             }
             .frame(width: leftColW)
             .frame(maxHeight: .infinity, alignment: .top)
@@ -506,12 +566,13 @@ struct ProjectStudioView: View {
             Button {
                 Task { await store.runAIClean(for: project) }
             } label: {
-                Text("整理")
+                Label("整理", systemImage: "wand.and.stars")
                     .font(.system(size: 12.5, weight: .medium))
             }
             .buttonStyle(.glass)
             .tint(nil)
             .disabled(store.segments.isEmpty || hasActiveTask)
+            .help("使用 AI 智能断句与校对字幕")
 
             HStack(spacing: 3) {
                 Button {
@@ -547,103 +608,64 @@ struct ProjectStudioView: View {
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
                 .disabled(hasActiveTask)
+                .accessibilityLabel("切换翻译目标语言")
                 .help("切换翻译目标语言")
             }
 
             Button {
                 store.pickAndImportSubtitleFile(for: project)
             } label: {
-                Image(systemName: "square.and.arrow.down")
+                Image(systemName: "doc.badge.plus")
                     .font(.system(size: 12.5, weight: .medium))
             }
             .buttonStyle(.glass)
             .tint(nil)
             .disabled(hasActiveTask)
+            .accessibilityLabel("导入外挂字幕")
             .help("导入外挂字幕 (.srt / .vtt / .ass)")
 
             Spacer(minLength: 8)
 
             if let task = activeProjectTask {
-                HStack(spacing: 8) {
-                    ProgressView(value: min(max(task.progress, 0), 100), total: 100)
-                        .progressViewStyle(.linear)
-                        .tint(task.isPaused ? .orange : ThemePalette.accent)
-                        .frame(width: 64)
-                    Text("\(Int(task.progress.rounded()))%")
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
-                        .contentTransition(.numericText())
-                    if !task.message.isEmpty {
-                        Text(task.message)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 140, alignment: .leading)
+                Button {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                        store.inspectorTab = .tasks
+                        store.inspectorVisible = true
                     }
-
-                    if task.isPaused {
-                        Button {
-                            Task { await store.resumeTask(task.id) }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text("继续")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(ThemePalette.accent, in: Capsule())
+                } label: {
+                    HStack(spacing: 6) {
+                        if task.isPaused {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.orange)
+                        } else {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(ThemePalette.accent)
                         }
-                        .buttonStyle(.plain)
-                    } else {
-                        Button {
-                            Task { await store.pauseTask(task.id) }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "pause.fill")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text("暂停")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(ThemePalette.surface(for: colorScheme), in: Capsule())
-                            .overlay(Capsule().strokeBorder(ThemePalette.cardStroke(for: colorScheme), lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
+                        Text("\(task.typeTitle) \(Int(task.progress.rounded()))%")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
+                            .contentTransition(.numericText())
                     }
-
-                    Button {
-                        Task { await store.cancelTask(task.id) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text("终止")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundStyle(.red)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.red.opacity(colorScheme == .dark ? 0.22 : 0.13), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(ThemePalette.surfaceInset(for: colorScheme), in: Capsule())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(ThemePalette.surfaceInset(for: colorScheme), in: Capsule())
+                .buttonStyle(.plain)
+                .help("查看后台任务详情")
             } else if let failed = latestFailedProjectTask {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(.orange)
-                    Text(failed.error ?? (failed.message.isEmpty ? "\(failed.typeTitle)失败" : failed.message))
+                    let shortErr = store.sanitizeUserFacingMessage(
+                        failed.error ?? (failed.message.isEmpty ? "\(failed.typeTitle)失败" : failed.message)
+                    )
+                    Text(shortErr.isEmpty ? "\(failed.typeTitle)失败" : shortErr)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.orange)
                         .lineLimit(1)
@@ -672,6 +694,7 @@ struct ProjectStudioView: View {
                         .lineLimit(1)
                 }
                 .buttonStyle(.plain)
+                .help("配置转写模型与推理引擎")
             }
         }
         .padding(.horizontal, 12)
@@ -706,6 +729,7 @@ struct ProjectStudioView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(store.videoPlaybackURL(for: project) == nil)
+                    .accessibilityLabel("从头重播当前字幕")
                     .help("从头重播此句 (R)")
 
                     Button {
@@ -725,6 +749,7 @@ struct ProjectStudioView: View {
                             .contentTransition(.symbolEffect(.replace))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(seg.locked ? "解锁当前字幕" : "锁定当前字幕")
                     .help(seg.locked ? "已锁定（点击解锁）" : "锁定此字幕防止批量改写")
 
                     Spacer(minLength: 6)
@@ -745,6 +770,7 @@ struct ProjectStudioView: View {
                     .tint(nil)
                     .controlSize(.small)
                     .disabled(seg.locked || (seg.end - seg.start) < 0.35)
+                    .accessibilityLabel("拆分当前句")
                     .help("拆分当前句")
 
                     Button {
@@ -759,6 +785,7 @@ struct ProjectStudioView: View {
                     .tint(nil)
                     .controlSize(.small)
                     .disabled(seg.locked || nextSeg == nil || (nextSeg?.locked ?? false))
+                    .accessibilityLabel("与下一条合并")
                     .help("与下一条合并")
 
                     Button {
@@ -773,9 +800,17 @@ struct ProjectStudioView: View {
                     .tint(nil)
                     .controlSize(.small)
                     .disabled(seg.locked)
+                    .accessibilityLabel("删除此字幕")
                     .help("删除此字幕")
 
-                    if isQuickEditDirty {
+                    if seg.locked {
+                        Label("已锁定", systemImage: "lock.fill")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(ThemePalette.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(ThemePalette.accent.opacity(0.11), in: Capsule())
+                    } else if isQuickEditDirty {
                         Text("未保存")
                             .font(.caption2)
                             .foregroundStyle(.orange)
@@ -790,20 +825,31 @@ struct ProjectStudioView: View {
                     .disabled(!isQuickEditDirty || seg.locked)
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("原文")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("输入或修改原文字幕…", text: $quickOriginalText, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(2...4)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("原文")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if seg.locked {
+                                Text("（点击上方锁图标解锁后可编辑）")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        TextField("输入或修改原文字幕…", text: $quickOriginalText, axis: .vertical)
+                            .textFieldStyle(.roundedBorder)
+                            .lineLimit(1...3)
+                            .disabled(seg.locked)
 
-                    Text("译文")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("输入或添加双语译文…", text: $quickTranslatedText, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(2...4)
+                        Text("译文")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("输入或添加双语译文…", text: $quickTranslatedText, axis: .vertical)
+                            .textFieldStyle(.roundedBorder)
+                            .lineLimit(1...3)
+                            .disabled(seg.locked)
+                    }
                 }
             } else {
                 VStack(spacing: 8) {
@@ -858,6 +904,7 @@ struct ProjectStudioView: View {
                     .buttonStyle(.glass)
                     .tint(nil)
                     .controlSize(.small)
+                    .accessibilityLabel("查找与批量替换")
                     .help("查找与批量替换")
 
                     Button {
@@ -870,7 +917,8 @@ struct ProjectStudioView: View {
                     .tint(nil)
                     .controlSize(.small)
                     .disabled(store.segments.isEmpty)
-                    .help("撤销上一步字幕修改")
+                    .accessibilityLabel("撤销字幕修改")
+                    .help("撤销上一步字幕修改 (⌘Z)")
 
                     Button {
                         Task { await store.redoEditor(projectId: project.id) }
@@ -882,7 +930,8 @@ struct ProjectStudioView: View {
                     .tint(nil)
                     .controlSize(.small)
                     .disabled(store.segments.isEmpty)
-                    .help("重做字幕修改")
+                    .accessibilityLabel("重做字幕修改")
+                    .help("重做字幕修改 (⇧⌘Z)")
 
                     Button {
                         autoFollowPlayback.toggle()
@@ -894,6 +943,7 @@ struct ProjectStudioView: View {
                     .buttonStyle(.glass)
                     .tint(nil)
                     .controlSize(.small)
+                    .accessibilityLabel(autoFollowPlayback ? "关闭播放自动跟随" : "开启播放自动跟随")
                     .help(autoFollowPlayback ? "播放自动跟随：开启" : "播放自动跟随：关闭")
 
                     Text("\(filteredSegments.count) 条")
@@ -994,64 +1044,20 @@ struct ProjectStudioView: View {
 
             if store.segments.isEmpty {
                 if let task = activeProjectTask {
-                    VStack(spacing: 14) {
-                        HStack(spacing: 8) {
-                            if task.isPaused {
-                                Image(systemName: "pause.circle.fill")
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(.orange)
-                            } else {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-                            Text(task.typeTitle)
-                                .font(.headline)
-                            Text("\(Int(task.progress.rounded()))%")
-                                .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
-                                .contentTransition(.numericText())
-                        }
+                    VStack(spacing: 12) {
+                        Image(systemName: task.isPaused ? "pause.circle" : "text.badge.checkmark")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(task.isPaused ? .orange : ThemePalette.accent)
 
-                        ProgressView(value: min(max(task.progress, 0), 100), total: 100)
-                            .progressViewStyle(.linear)
-                            .tint(task.isPaused ? .orange : ThemePalette.accent)
-                            .frame(maxWidth: 340)
+                        Text(task.isPaused ? "任务已暂停，继续后将恢复生成字幕" : "字幕生成中，完成后将自动显示于此")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
 
-                        Text(task.message.isEmpty ? "正在后台执行流水线任务…" : task.message)
-                            .font(.subheadline)
+                        Text(task.message.isEmpty ? "可在下方悬浮任务栏查看详细进度或控制任务" : task.message)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-
-                        HStack(spacing: 10) {
-                            if task.isPaused {
-                                Button {
-                                    Task { await store.resumeTask(task.id) }
-                                } label: {
-                                    Label("继续任务", systemImage: "play.fill")
-                                }
-                                .buttonStyle(.glassProminent)
-                                .tint(ThemePalette.accent)
-                                .controlSize(.small)
-                            } else {
-                                Button {
-                                    Task { await store.pauseTask(task.id) }
-                                } label: {
-                                    Label("暂停", systemImage: "pause.fill")
-                                }
-                                .buttonStyle(.glass)
-                                .tint(nil)
-                                .controlSize(.small)
-                            }
-
-                            Button(role: .destructive) {
-                                Task { await store.cancelTask(task.id) }
-                            } label: {
-                                Label("终止任务", systemImage: "stop.fill")
-                            }
-                            .buttonStyle(.glass)
-                            .tint(nil)
-                            .controlSize(.small)
-                        }
+                            .frame(maxWidth: 320)
 
                         if let count = task.details?.generatedSegments, count > 0 {
                             Text("已识别 \(count) 条草稿台词")
@@ -1089,11 +1095,14 @@ struct ProjectStudioView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 30))
                             .foregroundStyle(.orange)
-                        Text(failed.error ?? (failed.message.isEmpty ? "\(failed.typeTitle)未能完成" : failed.message))
+                        let cleanErr = store.sanitizeUserFacingMessage(
+                            failed.error ?? (failed.message.isEmpty ? "\(failed.typeTitle)未能完成" : failed.message)
+                        )
+                        Text(cleanErr.isEmpty ? "\(failed.typeTitle)未能完成" : cleanErr)
                             .font(.headline)
                             .multilineTextAlignment(.center)
-                        if let suggestion = failed.suggestion, !suggestion.isEmpty {
-                            Text(suggestion)
+                        if let cleanSuggestion = store.sanitizedSuggestion(error: failed.error, suggestion: failed.suggestion) {
+                            Text(cleanSuggestion)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -1116,12 +1125,15 @@ struct ProjectStudioView: View {
                             .foregroundStyle(.secondary)
                         Text("暂无字幕内容")
                             .font(.headline)
-                        Text("可在右上角打开「AI 与转写」抽屉，选择本地模型一键生成")
+                        Text("可在右上角打开「任务与工具」面板，选择本地模型一键生成字幕")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         Button {
-                            store.inspectorVisible = true
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                                store.inspectorTab = .workflow
+                                store.inspectorVisible = true
+                            }
                         } label: {
                             Label("打开转写与 AI 工具", systemImage: "sparkles")
                         }
@@ -1139,6 +1151,7 @@ struct ProjectStudioView: View {
                             ForEach(filteredSegments) { segment in
                                 let isRowEditing = editingIndex == segment.index
                                 TranscriptSegmentRowView(
+                                    colorScheme: colorScheme,
                                     segment: segment,
                                     isActive: currentActiveIdx == segment.index,
                                     isFocused: currentFocusedIdx == segment.index,
@@ -1155,10 +1168,16 @@ struct ProjectStudioView: View {
                                         NSApp.keyWindow?.makeFirstResponder(nil)
                                     },
                                     onTapRow: {
-                                        let clicks = NSApp.currentEvent?.clickCount ?? 1
-                                        if clicks >= 2 {
+                                        let now = CFAbsoluteTimeGetCurrent()
+                                        let isDoubleTap = (NSApp.currentEvent?.clickCount ?? 1) >= 2
+                                            || (lastRowTapIndex == segment.index && (now - lastRowTapTime) < 0.42)
+                                        if isDoubleTap {
+                                            lastRowTapIndex = nil
+                                            lastRowTapTime = 0
                                             beginEdit(segment)
                                         } else {
+                                            lastRowTapIndex = segment.index
+                                            lastRowTapTime = now
                                             if let edIdx = editingIndex, edIdx != segment.index,
                                                let prev = segmentMap[edIdx] {
                                                 commitEdit(prev)
@@ -1212,22 +1231,37 @@ struct ProjectStudioView: View {
         if let seg = segmentMap[idx] {
             quickOriginalText = seg.primaryDisplayText
             quickTranslatedText = seg.translatedText
+            quickEditLoadedSegmentKey = quickEditKey(for: seg)
+            quickEditBaselineOriginal = seg.primaryDisplayText
+            quickEditBaselineTranslated = seg.translatedText
         }
     }
 
     private func syncQuickEditToCurrentFocus(force: Bool = false) {
-        guard force || !isQuickEditDirty else { return }
         if let seg = focusedSegment {
+            let key = quickEditKey(for: seg)
+            guard force || quickEditLoadedSegmentKey != key || !isQuickEditDirty else { return }
             selectedIndex = seg.index
             quickOriginalText = seg.primaryDisplayText
             quickTranslatedText = seg.translatedText
+            quickEditLoadedSegmentKey = key
+            quickEditBaselineOriginal = seg.primaryDisplayText
+            quickEditBaselineTranslated = seg.translatedText
         } else {
+            selectedIndex = nil
             quickOriginalText = ""
             quickTranslatedText = ""
+            quickEditLoadedSegmentKey = nil
+            quickEditBaselineOriginal = ""
+            quickEditBaselineTranslated = ""
         }
     }
 
     private func commitQuickEdit(_ segment: SubtitleSegment) {
+        guard !segment.locked else {
+            store.showToast("第 #\(segment.index) 条字幕已锁定，请先解锁再编辑", severity: .info)
+            return
+        }
         let clean = quickOriginalText
         let trans = quickTranslatedText
         Task {
@@ -1237,15 +1271,21 @@ struct ProjectStudioView: View {
                 cleanText: clean,
                 translatedText: trans
             )
+            syncQuickEditToCurrentFocus(force: true)
         }
     }
 
     private func beginEdit(_ segment: SubtitleSegment) {
+        guard !segment.locked else {
+            selectSegmentByIndex(segment.index)
+            store.showToast("第 #\(segment.index) 条字幕已锁定，请先解锁再编辑", severity: .info)
+            return
+        }
         selectSegmentByIndex(segment.index)
         editingIndex = segment.index
         draftCleanText = segment.primaryDisplayText
         draftTranslatedText = segment.translatedText
-        DispatchQueue.main.async {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
             inlineFocusedField = .original(segment.index)
         }
     }
@@ -1259,6 +1299,9 @@ struct ProjectStudioView: View {
         if selectedIndex == segment.index {
             quickOriginalText = clean
             quickTranslatedText = trans
+            quickEditLoadedSegmentKey = quickEditKey(for: segment)
+            quickEditBaselineOriginal = clean
+            quickEditBaselineTranslated = trans
         }
         Task {
             await store.updateSegment(
@@ -1298,11 +1341,16 @@ struct ProjectStudioView: View {
 
     private func handleStudioKeyDown(_ event: NSEvent) -> Bool {
         guard store.activeProject != nil,
+              store.pendingCloudConsent == nil,
+              !store.isBusyOperation,
+              NSApp.modalWindow == nil,
               let win = NSApp.keyWindow,
-              win.identifier?.rawValue != "subtitle-factory-settings-window",
-              win.title != "设置",
+              !(win is NSPanel),
+              !win.isSheet,
+              win.sheetParent == nil,
               win.attachedSheet == nil,
-              !store.isBusyOperation else {
+              win.identifier?.rawValue != "subtitle-factory-settings-window",
+              win.title != "设置" else {
             return false
         }
 
@@ -1312,6 +1360,17 @@ struct ProjectStudioView: View {
         let opt = flags.contains(.option)
         let ctrl = flags.contains(.control)
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        // Always intercept Cmd+W in Studio before NSTextView handling so closing a project
+        // reliably returns to Library Home (even when quickEditCard or search has focus)
+        // instead of falling through to macOS File -> Close and quitting the app window.
+        if cmd && !shift && !opt && !ctrl && chars == "w" {
+            editingIndex = nil
+            inlineFocusedField = nil
+            win.makeFirstResponder(nil)
+            store.closeActiveProject()
+            return true
+        }
 
         if let textView = win.firstResponder as? NSTextView {
             if event.keyCode == 53 {
@@ -1547,7 +1606,7 @@ struct ProjectStudioView: View {
                         step: 0.04
                     )
 
-                    Toggle(isOn: $store.subtitleStyle.enableShadow) {
+                    HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("文字投影")
                                 .font(.subheadline.weight(.medium))
@@ -1555,8 +1614,12 @@ struct ProjectStudioView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        Spacer(minLength: 8)
+                        Toggle("文字投影", isOn: $store.subtitleStyle.enableShadow)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
                     }
-                    .toggleStyle(.switch)
                 }
                 .padding(20)
             }
@@ -1682,15 +1745,19 @@ struct ProjectStudioView: View {
 
     private func exportCard(format: String, title: String, detail: String, workflowTag: String, icon: String) -> some View {
         let isVideoCard = format == "mp4"
+        let mp4Unavailable = isVideoCard && !project.videoAvailable
+        let readyURL = isVideoCard ? store.hardsubExportURL(for: project) : nil
+        let isFresh = isVideoCard ? store.isHardsubExportFresh(for: project, bilingual: exportBilingual) : false
         return ExportFormatCardView(
             format: format,
             title: title,
-            detail: detail,
-            workflowTag: workflowTag,
+            detail: mp4Unavailable ? "当前项目为纯音频或未缓存本地视频，暂不支持压制 MP4 成片。" : detail,
+            workflowTag: mp4Unavailable ? "需本地视频画面" : workflowTag,
             icon: icon,
-            disabled: store.segments.isEmpty,
+            disabled: store.segments.isEmpty || mp4Unavailable,
             renderTask: isVideoCard ? activeRenderTask : nil,
-            readyExportURL: isVideoCard ? store.hardsubExportURL(for: project) : nil,
+            readyExportURL: readyURL,
+            isExportFresh: isFresh,
             onCancelRender: {
                 if let task = activeRenderTask {
                     Task { await store.cancelTask(task.id) }
@@ -1708,7 +1775,7 @@ struct ProjectStudioView: View {
                 }
             },
             onSaveReadyExport: {
-                store.saveHardsubVideo(for: project)
+                store.saveHardsubVideo(for: project, bilingual: exportBilingual)
             },
             onRevealReadyExport: {
                 store.revealHardsubVideoInFinder(for: project)
@@ -1732,6 +1799,7 @@ private struct ExportFormatCardView: View {
     let disabled: Bool
     var renderTask: TaskStatus? = nil
     var readyExportURL: URL? = nil
+    var isExportFresh: Bool = false
     var onCancelRender: (() -> Void)? = nil
     var onPauseResumeRender: (() -> Void)? = nil
     var onSaveReadyExport: (() -> Void)? = nil
@@ -1752,12 +1820,21 @@ private struct ExportFormatCardView: View {
                 Spacer()
 
                 if format == "mp4" && readyExportURL != nil && renderTask == nil {
-                    Text("已生成成片")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.green)
-                        .padding(.horizontal, 8.5)
-                        .padding(.vertical, 3.5)
-                        .background(Color.green.opacity(0.12), in: Capsule())
+                    if isExportFresh {
+                        Text("已生成成片")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 3.5)
+                            .background(Color.green.opacity(0.12), in: Capsule())
+                    } else {
+                        Text("内容已更新，建议重新压制")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 3.5)
+                            .background(Color.orange.opacity(0.12), in: Capsule())
+                    }
                 }
 
                 Text(".\(format.uppercased())")
@@ -1810,25 +1887,41 @@ private struct ExportFormatCardView: View {
                 }
             } else if format == "mp4" && readyExportURL != nil {
                 HStack(spacing: 8) {
-                    Button("重新压制", action: onExport)
-                        .buttonStyle(.glass)
-                        .tint(nil)
-                        .controlSize(.small)
-                        .disabled(disabled)
-
-                    Spacer()
-
-                    if let onRevealReadyExport {
-                        Button("定位文件", action: onRevealReadyExport)
+                    if isExportFresh {
+                        Button("重新压制", action: onExport)
                             .buttonStyle(.glass)
                             .tint(nil)
                             .controlSize(.small)
-                    }
+                            .disabled(disabled)
 
-                    if let onSaveReadyExport {
-                        Button("另存成片…", action: onSaveReadyExport)
+                        Spacer()
+
+                        if let onRevealReadyExport {
+                            Button("定位文件", action: onRevealReadyExport)
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.small)
+                        }
+
+                        if let onSaveReadyExport {
+                            Button("另存成片…", action: onSaveReadyExport)
+                                .buttonStyle(.glassProminent)
+                                .tint(ThemePalette.accent)
+                        }
+                    } else {
+                        if let onSaveReadyExport {
+                            Button("另存旧成片…", action: onSaveReadyExport)
+                                .buttonStyle(.glass)
+                                .tint(nil)
+                                .controlSize(.small)
+                        }
+
+                        Spacer()
+
+                        Button("重新压制成片", action: onExport)
                             .buttonStyle(.glassProminent)
                             .tint(ThemePalette.accent)
+                            .disabled(disabled)
                     }
                 }
             } else {
@@ -1856,8 +1949,7 @@ private struct ExportFormatCardView: View {
 }
 
 private struct TranscriptSegmentRowView: View, Equatable {
-    @Environment(\.colorScheme) private var colorScheme
-
+    let colorScheme: ColorScheme
     let segment: SubtitleSegment
     let isActive: Bool
     let isFocused: Bool
@@ -1874,7 +1966,8 @@ private struct TranscriptSegmentRowView: View, Equatable {
     @State private var isHovered = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.segment == rhs.segment
+        lhs.colorScheme == rhs.colorScheme
+            && lhs.segment == rhs.segment
             && lhs.isActive == rhs.isActive
             && lhs.isFocused == rhs.isFocused
             && lhs.isEditing == rhs.isEditing
@@ -1882,7 +1975,7 @@ private struct TranscriptSegmentRowView: View, Equatable {
     }
 
     var body: some View {
-        let showTranslatedColumn = !segment.translatedText.isEmpty
+        let showTranslatedDisplay = !segment.translatedText.isEmpty
 
         HStack(alignment: .top, spacing: 10) {
             RoundedRectangle(cornerRadius: 2, style: .continuous)
@@ -1903,17 +1996,21 @@ private struct TranscriptSegmentRowView: View, Equatable {
                     Spacer()
 
                     if segment.locked {
-                        Image(systemName: "lock.fill")
+                        Label("已锁定", systemImage: "lock.fill")
+                            .labelStyle(.iconOnly)
                             .font(.system(size: 10))
                             .foregroundStyle(ThemePalette.accent)
+                            .help("该字幕已锁定，请先解锁再编辑")
+                    } else {
+                        Button(action: onBeginEdit) {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("编辑第 \(segment.index) 条字幕")
+                        .help("行内编辑")
                     }
-
-                    Button(action: onBeginEdit) {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
 
                     Text("#\(segment.index)")
                         .font(.system(size: 10, design: .monospaced))
@@ -1927,12 +2024,10 @@ private struct TranscriptSegmentRowView: View, Equatable {
                             .focused(inlineFocusedField, equals: .original(segment.index))
                             .onSubmit(onCommitEdit)
 
-                        if showTranslatedColumn {
-                            TextField("译文内容", text: $draftTranslatedText, axis: .vertical)
-                                .textFieldStyle(.roundedBorder)
-                                .focused(inlineFocusedField, equals: .translated(segment.index))
-                                .onSubmit(onCommitEdit)
-                        }
+                        TextField("译文内容（留空或手动输入译文…）", text: $draftTranslatedText, axis: .vertical)
+                            .textFieldStyle(.roundedBorder)
+                            .focused(inlineFocusedField, equals: .translated(segment.index))
+                            .onSubmit(onCommitEdit)
 
                         HStack(spacing: 8) {
                             Button("保存", action: onCommitEdit)
@@ -1950,7 +2045,7 @@ private struct TranscriptSegmentRowView: View, Equatable {
                         .foregroundStyle(.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if showTranslatedColumn && !segment.translatedText.isEmpty {
+                    if showTranslatedDisplay {
                         Text(segment.translatedText)
                             .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
@@ -1978,7 +2073,11 @@ private struct TranscriptSegmentRowView: View, Equatable {
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onTapGesture(perform: onTapRow)
         .contextMenu {
-            Button("编辑该句", action: onBeginEdit)
+            if segment.locked {
+                Text("已锁定（请先在左侧精修卡解锁）")
+            } else {
+                Button("编辑该句", action: onBeginEdit)
+            }
             Button("跳转到此处播放", action: onSeek)
         }
     }

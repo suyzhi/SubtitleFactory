@@ -38,6 +38,23 @@ def get_batch_detail(batch_id: str) -> dict[str, Any]:
             "SELECT * FROM batch_item_stages WHERE item_id IN (SELECT id FROM batch_items WHERE batch_id=?)",
             (batch_id,),
         ).fetchall()
+        project_ids = [row["project_id"] for row in rows if row["project_id"]]
+        projects_by_id: dict[str, dict[str, Any]] = {}
+        if project_ids:
+            placeholders = ",".join("?" for _ in project_ids)
+            project_rows = db.execute(
+                f"""SELECT p.*, COALESCE(sc.cnt, 0) AS segments_count
+                    FROM projects p
+                    LEFT JOIN (SELECT project_id, COUNT(*) AS cnt FROM segments GROUP BY project_id) sc
+                      ON sc.project_id = p.id
+                    WHERE p.id IN ({placeholders})""",
+                project_ids,
+            ).fetchall()
+            for raw_project in project_rows:
+                projects_by_id[raw_project["id"]] = {
+                    **project_to_dict(raw_project),
+                    "segments_count": raw_project["segments_count"],
+                }
     finally:
         db.close()
     stage_map: dict[str, dict[str, Any]] = {}
@@ -52,21 +69,7 @@ def get_batch_detail(batch_id: str) -> dict[str, Any]:
         }
     items = []
     for row in rows:
-        project = None
-        if row["project_id"]:
-            project_row = get_db()
-            try:
-                raw_project = project_row.execute(
-                    "SELECT p.*,(SELECT COUNT(*) FROM segments s WHERE s.project_id=p.id) segments_count FROM projects p WHERE p.id=?",
-                    (row["project_id"],),
-                ).fetchone()
-            finally:
-                project_row.close()
-            if raw_project:
-                project = {
-                    **project_to_dict(raw_project),
-                    "segments_count": raw_project["segments_count"],
-                }
+        project = projects_by_id.get(row["project_id"]) if row["project_id"] else None
         items.append(
             {
                 "id": row["id"],

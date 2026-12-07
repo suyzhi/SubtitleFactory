@@ -5,18 +5,20 @@ struct LibraryHomeView: View {
     @EnvironmentObject private var store: BackendStore
     @Environment(\.colorScheme) private var colorScheme
 
+    var isInteractive: Bool = true
+
     @FocusState private var linkFieldFocused: Bool
+    @FocusState private var searchFieldFocused: Bool
+    @State private var linkFocusTask: Task<Void, Never>?
     @State private var linkURLText = ""
     @State private var linkTitleText = ""
     @State private var linkAsPlaylist = true
     @State private var isSubmittingLink = false
+    @State private var linkValidationError: String? = nil
 
     @State private var renamingProject: Project?
     @State private var renameText = ""
-    @State private var showEmptyTrashConfirm = false
-
-    @State private var playlistPendingDelete: PlaylistBatchSummary?
-    @State private var playlistPendingAction: PlaylistConfirmedAction?
+    @State private var activeAlert: LibraryAlertState?
 
     private struct PlaylistConfirmedAction: Identifiable {
         let id = UUID()
@@ -27,8 +29,42 @@ struct LibraryHomeView: View {
         let stage: String
     }
 
+    private enum LibraryAlertState: Identifiable {
+        case emptyTrash
+        case deleteProjectForever(Project)
+        case trashRunningProject(Project)
+        case deletePlaylist(PlaylistBatchSummary)
+        case runPlaylistStage(PlaylistConfirmedAction)
+
+        var id: String {
+            switch self {
+            case .emptyTrash: return "emptyTrash"
+            case .deleteProjectForever(let p): return "deleteForever-\(p.id)"
+            case .trashRunningProject(let p): return "trashRunning-\(p.id)"
+            case .deletePlaylist(let s): return "deletePlaylist-\(s.id)"
+            case .runPlaylistStage(let a): return "runStage-\(a.id.uuidString)"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .emptyTrash:
+                return "清空回收站"
+            case .deleteProjectForever:
+                return "永久删除项目？"
+            case .trashRunningProject:
+                return "终止任务并移入回收站？"
+            case .deletePlaylist:
+                return "永久删除播放列表？"
+            case .runPlaylistStage(let pending):
+                return pending.title
+            }
+        }
+    }
+
     private struct LinkAnalysis {
         let trimmed: String
+        let normalizedURL: String
         let listId: String?
         let videoId: String?
         let isExplicitPlaylist: Bool
@@ -38,20 +74,53 @@ struct LibraryHomeView: View {
 
     private var linkAnalysis: LinkAnalysis {
         let trimmed = linkURLText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let components = URLComponents(string: trimmed) else {
-            return LinkAnalysis(trimmed: trimmed, listId: nil, videoId: nil, isExplicitPlaylist: false)
+        guard !trimmed.isEmpty else {
+            return LinkAnalysis(trimmed: trimmed, normalizedURL: trimmed, listId: nil, videoId: nil, isExplicitPlaylist: false)
+        }
+        let lowerTrimmed = trimmed.lowercased()
+        let parseCandidate: String
+        if !trimmed.contains("://"),
+           (lowerTrimmed.hasPrefix("youtube.com")
+            || lowerTrimmed.hasPrefix("www.youtube.com")
+            || lowerTrimmed.hasPrefix("m.youtube.com")
+            || lowerTrimmed.hasPrefix("music.youtube.com")
+            || lowerTrimmed.hasPrefix("youtu.be")
+            || lowerTrimmed.hasPrefix("www.youtu.be")) {
+            parseCandidate = "https://\(trimmed)"
+        } else {
+            parseCandidate = trimmed
+        }
+        guard let components = URLComponents(string: parseCandidate) else {
+            return LinkAnalysis(trimmed: trimmed, normalizedURL: parseCandidate, listId: nil, videoId: nil, isExplicitPlaylist: false)
         }
         let host = (components.host ?? "").lowercased()
-        let isYouTube = host.contains("youtube.com") || host.contains("youtu.be")
-        guard isYouTube else {
-            return LinkAnalysis(trimmed: trimmed, listId: nil, videoId: nil, isExplicitPlaylist: false)
+        let isYouTubeHost = host == "youtube.com" || host.hasSuffix(".youtube.com")
+        let isYoutuBeHost = host == "youtu.be" || host.hasSuffix(".youtu.be")
+        guard isYouTubeHost || isYoutuBeHost else {
+            return LinkAnalysis(trimmed: trimmed, normalizedURL: parseCandidate, listId: nil, videoId: nil, isExplicitPlaylist: false)
         }
         let items = components.queryItems ?? []
-        let listId = items.first(where: { $0.name == "list" })?.value.flatMap { $0.isEmpty ? nil : $0 }
-        let videoId = items.first(where: { $0.name == "v" })?.value.flatMap { $0.isEmpty ? nil : $0 }
-        let isExplicit = components.path.lowercased().contains("/playlist") && listId != nil
+        let listId = items.first(where: { $0.name.lowercased() == "list" })?.value.flatMap { $0.isEmpty ? nil : $0 }
+
+        var videoId = items.first(where: { $0.name.lowercased() == "v" })?.value.flatMap { $0.isEmpty ? nil : $0 }
+        let pathParts = components.path
+            .split(separator: "/")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        if videoId == nil {
+            if isYoutuBeHost, let first = pathParts.first, first.lowercased() != "playlist" {
+                videoId = first
+            } else if isYouTubeHost, pathParts.count >= 2,
+                      ["shorts", "live", "embed", "v"].contains(pathParts[0].lowercased()) {
+                videoId = pathParts[1]
+            }
+        }
+
+        let lowerPath = components.path.lowercased()
+        let isExplicit = listId != nil && (lowerPath.contains("/playlist") || videoId == nil)
         return LinkAnalysis(
             trimmed: trimmed,
+            normalizedURL: parseCandidate,
             listId: listId,
             videoId: videoId,
             isExplicitPlaylist: isExplicit
@@ -74,6 +143,38 @@ struct LibraryHomeView: View {
             VStack(alignment: .leading, spacing: 20) {
                 heroHeader
 
+                if case .error(let errMsg) = store.connectionState {
+                    HStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.red)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("本地引擎异常")
+                                .font(.system(size: 13.5, weight: .semibold))
+                            Text(errMsg)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button("重试启动") {
+                            store.restartBackend()
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(.red)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.red.opacity(colorScheme == .dark ? 0.16 : 0.08))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(Color.red.opacity(0.30), lineWidth: 1)
+                            )
+                    )
+                }
+
                 if store.inlineLinkBarExpanded {
                     inlineLinkInputCard
                         .transition(.move(edge: .top).combined(with: .opacity))
@@ -95,58 +196,116 @@ struct LibraryHomeView: View {
         }
         .background(ThemePalette.canvas(for: colorScheme))
         .animation(.spring(response: 0.30, dampingFraction: 0.84), value: store.inlineLinkBarExpanded)
-        .onChange(of: linkURLText) { _, _ in
-            let info = linkAnalysis
-            if info.isExplicitPlaylist {
-                linkAsPlaylist = true
-            } else if info.hasBothVideoAndList {
-                linkAsPlaylist = true
+        .onChange(of: store.inlineLinkBarExpanded) { _, expanded in
+            if expanded {
+                scheduleLinkFieldFocus()
             } else {
-                linkAsPlaylist = false
+                linkFocusTask?.cancel()
+                linkFocusTask = nil
+                linkValidationError = nil
             }
         }
-        .alert("重命名项目", isPresented: Binding(
-            get: { renamingProject != nil },
-            set: { if !$0 { renamingProject = nil } }
-        )) {
-            TextField("项目名称", text: $renameText)
-            Button("取消", role: .cancel) { renamingProject = nil }
-            Button("保存") {
-                if let p = renamingProject {
-                    Task { await store.renameProject(p, to: renameText) }
+        .onChange(of: store.linkFocusRequestID) { _, _ in
+            scheduleLinkFieldFocus()
+        }
+        .onChange(of: isInteractive) { _, interactive in
+            if interactive {
+                if store.inlineLinkBarExpanded {
+                    scheduleLinkFieldFocus()
                 }
-                renamingProject = nil
+            } else {
+                linkFocusTask?.cancel()
+                linkFocusTask = nil
+                linkFieldFocused = false
+                searchFieldFocused = false
+                NSApp.keyWindow?.makeFirstResponder(nil)
             }
         }
-        .alert("清空回收站", isPresented: $showEmptyTrashConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("清空全部", role: .destructive) {
-                Task { await store.emptyTrash() }
+        .onChange(of: linkURLText) { _, _ in
+            linkValidationError = nil
+            // Default to playlist mode whenever a new playlist-capable URL is entered or cleared.
+            let info = linkAnalysis
+            if info.trimmed.isEmpty || info.isExplicitPlaylist || info.hasBothVideoAndList {
+                linkAsPlaylist = true
             }
-        } message: {
-            Text("将永久删除回收站中的全部 \(store.trashedProjects.count) 个项目及本地媒体文件，此操作不可撤销。")
         }
-        .alert(item: $playlistPendingDelete) { summary in
-            Alert(
-                title: Text("永久删除播放列表？"),
-                message: Text("将永久删除「\(summary.title)」及其全部 \(summary.itemCount) 集本地视频、字幕和缓存记录，此操作不可恢复。"),
-                primaryButton: .destructive(Text("永久删除全部文件")) {
-                    Task { await store.deletePlaylistBatch(summary.id) }
-                },
-                secondaryButton: .cancel(Text("取消"))
-            )
-        }
-        .alert(item: $playlistPendingAction) { pending in
-            Alert(
-                title: Text(pending.title),
-                message: Text(pending.message),
-                primaryButton: .default(Text(pending.confirmLabel)) {
-                    Task {
-                        await store.runPlaylistStage(batchId: pending.batchId, stage: pending.stage, aiAuthorized: true)
+        // Keep both LibraryHomeView alerts on dedicated sibling anchors using modern SwiftUI `.alert`
+        // so they never shadow each other or get swallowed by ancestor alerts on macOS 26.
+        .background {
+            ZStack {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .alert(
+                        "重命名项目",
+                        isPresented: Binding(
+                            get: { renamingProject != nil },
+                            set: { if !$0 { renamingProject = nil } }
+                        ),
+                        presenting: renamingProject
+                    ) { project in
+                        TextField("项目名称", text: $renameText)
+                        Button("取消", role: .cancel) { renamingProject = nil }
+                        Button("保存") {
+                            let targetName = renameText
+                            renamingProject = nil
+                            Task { await store.renameProject(project, to: targetName) }
+                        }
                     }
-                },
-                secondaryButton: .cancel(Text("取消"))
-            )
+
+                Color.clear
+                    .allowsHitTesting(false)
+                    .alert(
+                        activeAlert?.title ?? "",
+                        isPresented: Binding(
+                            get: { activeAlert != nil },
+                            set: { if !$0 { activeAlert = nil } }
+                        ),
+                        presenting: activeAlert
+                    ) { alertState in
+                        switch alertState {
+                        case .emptyTrash:
+                            Button("清空全部", role: .destructive) {
+                                Task { await store.emptyTrash() }
+                            }
+                            Button("取消", role: .cancel) {}
+                        case .deleteProjectForever(let project):
+                            Button("彻底删除", role: .destructive) {
+                                Task { await store.deleteProjectForever(project) }
+                            }
+                            Button("取消", role: .cancel) {}
+                        case .trashRunningProject(let project):
+                            Button("终止并移入回收站", role: .destructive) {
+                                Task { await store.trashProject(project, terminate: true) }
+                            }
+                            Button("取消", role: .cancel) {}
+                        case .deletePlaylist(let summary):
+                            Button("永久删除全部文件", role: .destructive) {
+                                Task { await store.deletePlaylistBatch(summary.id) }
+                            }
+                            Button("取消", role: .cancel) {}
+                        case .runPlaylistStage(let pending):
+                            Button(pending.confirmLabel) {
+                                Task {
+                                    await store.runPlaylistStage(batchId: pending.batchId, stage: pending.stage, aiAuthorized: true)
+                                }
+                            }
+                            Button("取消", role: .cancel) {}
+                        }
+                    } message: { alertState in
+                        switch alertState {
+                        case .emptyTrash:
+                            Text("将永久删除回收站中的全部 \(store.trashedProjects.count) 个项目及本地媒体文件，此操作不可撤销。")
+                        case .deleteProjectForever(let project):
+                            Text("将永久删除「\(project.title)」及其本地视频、字幕和缓存文件，此操作不可撤销。")
+                        case .trashRunningProject(let project):
+                            Text("项目「\(project.title)」仍有后台任务运行中。确认将先终止运行中的任务，再把项目移入回收站。")
+                        case .deletePlaylist(let summary):
+                            Text("将永久删除「\(summary.title)」及其全部 \(summary.itemCount) 集本地视频、字幕和缓存记录，此操作不可恢复。")
+                        case .runPlaylistStage(let pending):
+                            Text(pending.message)
+                        }
+                    }
+            }
         }
     }
 
@@ -168,7 +327,7 @@ struct LibraryHomeView: View {
                     .font(.system(size: 30, weight: .bold))
                     .tracking(-0.5)
 
-                Text("导入视频或贴入链接，在原生工作台完成语音转写、AI 校对、双语精修与成片导出。")
+                Text("导入本地音视频或贴入链接，在原生工作台完成语音转写、AI 校对、双语精修与成片导出。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -179,9 +338,6 @@ struct LibraryHomeView: View {
                 Button {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
                         store.inlineLinkBarExpanded.toggle()
-                        if store.inlineLinkBarExpanded {
-                            linkFieldFocused = true
-                        }
                     }
                 } label: {
                     Label(store.inlineLinkBarExpanded ? "收起链接" : "添加链接", systemImage: store.inlineLinkBarExpanded ? "chevron.up" : "link")
@@ -194,11 +350,12 @@ struct LibraryHomeView: View {
                 Button {
                     store.pickAndImportLocalFile()
                 } label: {
-                    Label("导入视频", systemImage: "plus")
+                    Label("导入音视频", systemImage: "plus")
                         .font(.system(size: 13, weight: .semibold))
                 }
                 .buttonStyle(.glassProminent)
                 .tint(ThemePalette.accent)
+                .help("导入本地视频或音频（MP4 / MKV / MOV / WebM / AVI / MP3 / WAV / M4A / AAC / FLAC）")
             }
         }
     }
@@ -220,17 +377,19 @@ struct LibraryHomeView: View {
                         submitInlineLink()
                     }
 
-                if linkAnalysis.isExplicitPlaylist {
+                if effectiveImportAsPlaylist {
                     Text("播放列表")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(ThemePalette.accent)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3.5)
                         .background(ThemePalette.accent.opacity(0.11), in: Capsule())
-                } else if linkAnalysis.hasBothVideoAndList {
+                }
+
+                if linkAnalysis.hasBothVideoAndList {
                     Picker("导入模式", selection: $linkAsPlaylist) {
                         Text("单集").tag(false)
-                        Text("播放列表").tag(true)
+                        Text("整套列表").tag(true)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
@@ -252,11 +411,13 @@ struct LibraryHomeView: View {
                     Button {
                         linkURLText = ""
                         linkTitleText = ""
+                        linkValidationError = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("清空链接")
                 }
 
                 Button {
@@ -268,6 +429,17 @@ struct LibraryHomeView: View {
                 .buttonStyle(.glassProminent)
                 .tint(ThemePalette.accent)
                 .disabled(linkAnalysis.trimmed.isEmpty || isSubmittingLink)
+            }
+
+            if let err = linkValidationError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 11.5))
+                    Text(err)
+                        .font(.caption)
+                }
+                .foregroundStyle(.red)
+                .padding(.leading, 23)
             }
 
             if !effectiveImportAsPlaylist {
@@ -304,22 +476,52 @@ struct LibraryHomeView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .layeredCard(cornerRadius: 16)
+        .task {
+            scheduleLinkFieldFocus()
+        }
+    }
+
+    private func scheduleLinkFieldFocus() {
+        linkFocusTask?.cancel()
+        guard isInteractive && store.inlineLinkBarExpanded else { return }
+        linkFocusTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, isInteractive, store.inlineLinkBarExpanded else { return }
+            linkFieldFocused = true
+            // Second pass after spring/hero transition settles in case AppKit responder was still transferring.
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled,
+                  isInteractive,
+                  store.inlineLinkBarExpanded,
+                  !linkFieldFocused,
+                  !(NSApp.keyWindow?.firstResponder is NSTextView) else { return }
+            linkFieldFocused = true
+        }
     }
 
     private func submitInlineLink() {
         let info = linkAnalysis
         guard !info.trimmed.isEmpty, !isSubmittingLink else { return }
 
+        guard BackendStore.isValidHTTPURL(info.normalizedURL) else {
+            linkValidationError = "请输入有效的 http:// 或 https:// 视频链接（例如 https://www.youtube.com/watch?v=...）"
+            return
+        }
+        linkValidationError = nil
+
         isSubmittingLink = true
         let importPlaylist = effectiveImportAsPlaylist
         let finalURL: String
         if importPlaylist, let listId = info.listId {
-            finalURL = info.isExplicitPlaylist ? info.trimmed : "https://www.youtube.com/playlist?list=\(listId)"
-        } else if !importPlaylist, info.hasBothVideoAndList, var components = URLComponents(string: info.trimmed) {
-            components.queryItems = components.queryItems?.filter { $0.name != "list" && $0.name != "index" }
-            finalURL = components.string ?? info.trimmed
+            finalURL = info.isExplicitPlaylist ? info.normalizedURL : "https://www.youtube.com/playlist?list=\(listId)"
+        } else if !importPlaylist, info.hasBothVideoAndList, var components = URLComponents(string: info.normalizedURL) {
+            components.queryItems = components.queryItems?.filter {
+                let lower = $0.name.lowercased()
+                return lower != "list" && lower != "index"
+            }
+            finalURL = components.string ?? info.normalizedURL
         } else {
-            finalURL = info.trimmed
+            finalURL = info.normalizedURL
         }
         let title = linkTitleText
 
@@ -334,6 +536,7 @@ struct LibraryHomeView: View {
             if ok {
                 linkURLText = ""
                 linkTitleText = ""
+                linkValidationError = nil
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
                     store.inlineLinkBarExpanded = false
                 }
@@ -346,7 +549,7 @@ struct LibraryHomeView: View {
     private var controlsRow: some View {
         HStack(spacing: 12) {
             Picker("列表", selection: $store.libraryTab) {
-                Text("全部 (\(store.projects.count + store.playlistBatches.count))")
+                Text("全部 (\(store.totalActiveProjectsCount))")
                     .tag(LibraryTabMode.projects)
                 Text("播放列表 (\(store.playlistBatches.count))")
                     .tag(LibraryTabMode.playlists)
@@ -362,7 +565,7 @@ struct LibraryHomeView: View {
             if store.libraryTab == .trash {
                 if !store.trashedProjects.isEmpty {
                     Button(role: .destructive) {
-                        showEmptyTrashConfirm = true
+                        activeAlert = .emptyTrash
                     } label: {
                         Label("清空回收站", systemImage: "trash.slash")
                     }
@@ -373,9 +576,11 @@ struct LibraryHomeView: View {
                 HStack(spacing: 10) {
                     Picker("视图", selection: $store.compactListMode) {
                         Image(systemName: "square.grid.2x2")
+                            .accessibilityLabel("卡片网格视图")
                             .help("卡片网格视图")
                             .tag(false)
                         Image(systemName: "list.bullet")
+                            .accessibilityLabel("紧凑列表视图")
                             .help("紧凑列表视图")
                             .tag(true)
                     }
@@ -412,6 +617,7 @@ struct LibraryHomeView: View {
             )
             .textFieldStyle(.plain)
             .font(.system(size: 13.5))
+            .focused($searchFieldFocused)
 
             if !store.searchQuery.isEmpty {
                 Button {
@@ -421,6 +627,7 @@ struct LibraryHomeView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
             }
         }
         .padding(.horizontal, 14)
@@ -516,7 +723,13 @@ struct LibraryHomeView: View {
                                                         renameText = project.title
                                                         renamingProject = project
                                                     },
-                                                    onTrash: { Task { await store.trashProject(project) } }
+                                                    onTrash: {
+                                                        if store.activeTask(for: project.id) != nil {
+                                                            activeAlert = .trashRunningProject(project)
+                                                        } else {
+                                                            Task { await store.trashProject(project) }
+                                                        }
+                                                    }
                                                 )
                                             }
                                         }
@@ -544,7 +757,13 @@ struct LibraryHomeView: View {
                                                         renameText = project.title
                                                         renamingProject = project
                                                     },
-                                                    onTrash: { Task { await store.trashProject(project) } }
+                                                    onTrash: {
+                                                        if store.activeTask(for: project.id) != nil {
+                                                            activeAlert = .trashRunningProject(project)
+                                                        } else {
+                                                            Task { await store.trashProject(project) }
+                                                        }
+                                                    }
                                                 )
                                             }
                                         }
@@ -579,9 +798,10 @@ struct LibraryHomeView: View {
             ForEach(store.derivedFilteredPlaylists) { entry in
                 let detail = entry.detail
                 let items = entry.items
-                let isExpanded = alwaysExpanded
+                let defaultExpanded = alwaysExpanded
                     || store.expandedPlaylistIds.contains(detail.batch.id)
                     || detail.batch.isActive
+                let isExpanded = defaultExpanded && !store.collapsedPlaylistIds.contains(detail.batch.id)
 
                 PlaylistBatchCardView(
                     detail: detail,
@@ -593,7 +813,9 @@ struct LibraryHomeView: View {
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
                             if isExpanded {
                                 store.expandedPlaylistIds.remove(detail.batch.id)
+                                store.collapsedPlaylistIds.insert(detail.batch.id)
                             } else {
+                                store.collapsedPlaylistIds.remove(detail.batch.id)
                                 store.expandedPlaylistIds.insert(detail.batch.id)
                             }
                         }
@@ -624,17 +846,19 @@ struct LibraryHomeView: View {
                             Task { await store.runPlaylistStage(batchId: detail.batch.id, stage: stage) }
                         } else {
                             let label = stage == "clean" ? "AI 整理" : "AI 翻译"
-                            playlistPendingAction = PlaylistConfirmedAction(
-                                title: "确认批量\(label)",
-                                message: "将把该播放列表中符合条件的剧集字幕发送到当前 \(label) 服务，可能产生服务费用。",
-                                confirmLabel: "确认并开始",
-                                batchId: detail.batch.id,
-                                stage: stage
+                            activeAlert = .runPlaylistStage(
+                                PlaylistConfirmedAction(
+                                    title: "确认批量\(label)",
+                                    message: "将把该播放列表中符合条件的剧集字幕发送到当前 \(label) 服务，可能产生服务费用。",
+                                    confirmLabel: "确认并开始",
+                                    batchId: detail.batch.id,
+                                    stage: stage
+                                )
                             )
                         }
                     },
                     onDelete: {
-                        playlistPendingDelete = detail.batch
+                        activeAlert = .deletePlaylist(detail.batch)
                     }
                 )
             }
@@ -686,7 +910,7 @@ struct LibraryHomeView: View {
                         .tint(nil)
 
                         Button(role: .destructive) {
-                            Task { await store.deleteProjectForever(project) }
+                            activeAlert = .deleteProjectForever(project)
                         } label: {
                             Label("彻底删除", systemImage: "trash")
                                 .font(.system(size: 12.5, weight: .medium))
@@ -718,7 +942,6 @@ struct LibraryHomeView: View {
             Button {
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
                     store.inlineLinkBarExpanded = true
-                    linkFieldFocused = true
                 }
             } label: {
                 Label("添加播放列表链接", systemImage: "link")
@@ -749,7 +972,6 @@ struct LibraryHomeView: View {
                 Button {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
                         store.inlineLinkBarExpanded = true
-                        linkFieldFocused = true
                     }
                 } label: {
                     Label("添加链接", systemImage: "link")
@@ -760,7 +982,7 @@ struct LibraryHomeView: View {
                 Button {
                     store.pickAndImportLocalFile()
                 } label: {
-                    Label("导入视频", systemImage: "plus")
+                    Label("导入音视频", systemImage: "plus")
                 }
                 .buttonStyle(.glassProminent)
                 .tint(ThemePalette.accent)
@@ -845,11 +1067,12 @@ private struct PlaylistBatchCardView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
+                        let accuratePct = detail.batch.accurateProgressPercent
                         HStack(spacing: 8) {
-                            ProgressView(value: min(max(detail.batch.progress, 0), 100), total: 100)
+                            ProgressView(value: Double(accuratePct), total: 100)
                                 .progressViewStyle(.linear)
                                 .frame(maxWidth: 260)
-                            Text("\(Int(detail.batch.progress.rounded()))%")
+                            Text("\(accuratePct)%")
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -887,6 +1110,8 @@ private struct PlaylistBatchCardView: View {
                     }
                     .buttonStyle(.glass)
                     .tint(nil)
+                    .accessibilityLabel("播放列表更多操作")
+                    .help("播放列表操作")
 
                     Button(action: onToggleExpand) {
                         HStack(spacing: 5) {
@@ -1321,6 +1546,7 @@ private struct ProjectCardView: View {
                                 }
                                 .buttonStyle(.glass)
                                 .tint(nil)
+                                .accessibilityLabel(task.isPaused ? "继续任务" : "暂停任务")
                                 .help(task.isPaused ? "继续任务" : "暂停任务")
                             }
                             if let onCancelTask {
@@ -1333,6 +1559,7 @@ private struct ProjectCardView: View {
                                 }
                                 .buttonStyle(.glass)
                                 .tint(nil)
+                                .accessibilityLabel("终止任务")
                                 .help("终止任务")
                             }
                         } else {
@@ -1469,6 +1696,7 @@ private struct ProjectListRowView: View {
             }
             .buttonStyle(.glass)
             .tint(nil)
+            .accessibilityLabel("项目更多操作")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

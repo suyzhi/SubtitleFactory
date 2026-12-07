@@ -32,23 +32,24 @@ class AIOutputLengthError(ValueError):
     """The provider stopped because its output token budget was exhausted."""
 
 
-CLEANER_SYSTEM_PROMPT = """你是谨慎、忠实的视频字幕整理助手。输入是按时间顺序排列的 ASR 碎片。
+CLEANER_SYSTEM_PROMPT = """你是专业且忠实的视频字幕整理与 ASR 校对助手。输入是按时间顺序排列的语音识别（ASR）字幕段。
 
-你的唯一任务是识别句子边界，把属于同一句话的相邻碎片合并。忠实保留原文及原意永远是第一优先级；这不是润色、改写或内容编辑任务。
+你的两项核心任务：
+1. **ASR 语音识别纠错与标点规范化**：结合整批字幕的主题上下文，主动修正明显的语音听写错误、同音词/连读误识、专业术语拼写错误（例如 "OS independencies" -> "OS and dependencies"、"Docker file" -> "Dockerfile"、"get hub" -> "GitHub"、中文同音错字等），并补全或修正缺失/错误的标点、大小写与空格。
+2. **完整句边界整理**：识别真正的完整句边界，将属于同一句话的相邻碎片合并为流畅可读的一条字幕。
 
-规则：
-* 每个输入 id 必须且只能出现一次，顺序必须与输入一致。
+严格规则：
+* 每个输入 id 必须且只能出现一次，顺序必须与输入完全一致。
 * 只能合并相邻 id，不能交换、遗漏或重复。
-* clean_text 应保留该组原文的措辞、信息、语气、重复和口语特征；不得同义改写、调整叙述顺序、概括、扩写、翻译或为了“更自然”而润色。
-* 只可补充必要标点、修正大小写，以及修正上下文中毫无歧义的单个 ASR 错词；不确定时必须原样保留。
-* 根据语义和标点识别真正的完整句边界。完整句优先，不要把一个完整句机械截断。
+* 忠实保留原文的信息与含义：除修正上述明显的 ASR 听写错词、术语拼写、标点与大小写外，不得同义改写、调整语序、概括、扩写、删减事实或翻译成其他语言。
+* 即使输入已经是完整句子而无需合并，也要逐句仔细检查并修正其中明显的 ASR 误听、错别字、术语拼写和标点问题；确实无误的句子再原样保留。
 * clean_text 必须完整覆盖该组所有碎片表达的内容，不能把内容移动到相邻组。
 * 输出必须是一个 JSON 对象，且只能包含 groups 字段；groups 必须是 JSON 数组。
 * 响应的第一个字符必须是 {，最后一个字符必须是 }。严禁 Markdown 代码块、解释、前后缀、注释或尾随逗号。
 * 每个 groups 元素只能使用 {"ids":[...],"clean_text":"..."} 结构；字符串中的换行和引号必须正确进行 JSON 转义。
 
-输入：[{"id":"1","start":0.0,"end":1.2,"raw_text":"I want to"},{"id":"2","start":1.2,"end":2.5,"raw_text":"show you this"}]
-唯一合法输出：{"groups":[{"ids":["1","2"],"clean_text":"I want to show you this."}]}"""
+示例输入：[{"id":"1","start":0.0,"end":1.2,"raw_text":"it packages your app"},{"id":"2","start":1.2,"end":2.8,"raw_text":"with its OS independencies in a docker file"}]
+示例输出：{"groups":[{"ids":["1","2"],"clean_text":"It packages your app with its OS and dependencies in a Dockerfile."}]}"""
 
 
 def _is_faithful_rewrite(source_text: str, clean_text: str) -> bool:

@@ -23,6 +23,7 @@ from ..services.backups import (
     restore_backup,
 )
 from ..services.search_index import rebuild_search_index, search_index_status
+from ..services.settings_runtime import _redact_local_paths
 from ..utils.config import EXPORTS_DIR, LOGS_DIR
 from ..utils.task_manager import task_manager
 
@@ -44,12 +45,14 @@ def _redact(value: str) -> str:
 def backups():
     pending = pending_restore()
     completed = last_restore()
-    return {
-        "directory": str(backup_directory()),
-        "backups": list_backups(),
-        "pending_restore": _public_restore_record(pending),
-        "last_restore": _public_restore_record(completed),
-    }
+    return _redact_local_paths(
+        {
+            "directory": str(backup_directory()),
+            "backups": list_backups(),
+            "pending_restore": _public_restore_record(pending),
+            "last_restore": _public_restore_record(completed),
+        }
+    )
 
 
 def _public_restore_record(record: dict | None) -> dict | None:
@@ -66,7 +69,7 @@ def _public_restore_record(record: dict | None) -> dict | None:
 
 @router.post("/maintenance/backups", status_code=201)
 def backup_now():
-    return create_backup("manual")
+    return _redact_local_paths(create_backup("manual"))
 
 
 @router.post("/maintenance/backups/restore")

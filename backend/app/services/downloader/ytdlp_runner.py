@@ -455,7 +455,9 @@ def _ensure_mp4_avfoundation_playable(
         progress=remux_start,
         message="正在转换为 macOS 原生可播放编码...",
     )
-    encoder_args, encoder_name = select_h264_encoder_args(ffmpeg_path)
+    encoder_args, encoder_name = select_h264_encoder_args(
+        ffmpeg_path, source_video=video_path
+    )
     playable_tmp = video_path.with_name(f"{video_path.stem}.playable.mp4")
     playable_tmp.unlink(missing_ok=True)
     command = [

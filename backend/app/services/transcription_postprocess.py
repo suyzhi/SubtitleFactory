@@ -67,17 +67,99 @@ def _smart_merge(text1: str, text2: str) -> str:
     return f"{text1} {text2}"
 
 
+_CJK_KANA_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+
+
+def _is_cjk_dominant(text: str) -> bool:
+    non_space = re.sub(r"\s+", "", text or "")
+    if not non_space:
+        return False
+    cjk_count = len(_CJK_KANA_RE.findall(non_space))
+    return cjk_count >= max(1, len(non_space) // 4)
+
+
+def split_overlong_segment(
+    start: float,
+    end: float,
+    text: str,
+    *,
+    max_duration: float = 7.5,
+    max_chars_cjk: int = 38,
+    max_chars_latin: int = 85,
+    timings: list[dict] | None = None,
+) -> list[dict]:
+    """Split an overly long segment at sentence/clause boundaries with proportional timing."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return []
+    duration = max(0.05, float(end) - float(start))
+    is_cjk = _is_cjk_dominant(cleaned)
+    char_limit = max_chars_cjk if is_cjk else max_chars_latin
+    if duration <= max_duration and len(cleaned) <= char_limit:
+        return [{"start": round(start, 3), "end": round(end, 3), "text": cleaned}]
+
+    # First split on strong sentence-ending punctuation so natural sentences stay intact.
+    sentences = [
+        part.strip()
+        for part in re.findall(r".+?(?:[.。!！?？]+[\"”’')）]*|$)", cleaned)
+        if part.strip()
+    ] or [cleaned]
+
+    min_parts_by_duration = max(1, int((duration + max_duration - 1e-6) // max_duration))
+    pieces: list[str] = []
+    for sentence in sentences:
+        if len(sentence) <= char_limit:
+            pieces.append(sentence)
+        else:
+            pieces.extend(_split_text_into_pieces(sentence, char_limit, min_parts=1))
+
+    # Merge tiny trailing fragments (< 4 chars CJK or < 12 chars Latin) into neighbor when safe.
+    min_fragment = 4 if is_cjk else 12
+    merged_pieces: list[str] = []
+    for piece in pieces:
+        if (
+            merged_pieces
+            and len(piece) < min_fragment
+            and len(merged_pieces[-1]) + len(piece) <= char_limit + 6
+        ):
+            sep = "" if is_cjk else " "
+            merged_pieces[-1] = f"{merged_pieces[-1]}{sep}{piece}".strip()
+        else:
+            merged_pieces.append(piece)
+    pieces = merged_pieces or [cleaned]
+
+    # If the duration is still much longer than max_duration per piece, split the longest piece.
+    while len(pieces) < min_parts_by_duration:
+        longest_idx = max(range(len(pieces)), key=lambda i: len(pieces[i]))
+        candidate = pieces[longest_idx]
+        if len(candidate) < (min_fragment * 2):
+            break
+        sub = _split_text_into_pieces(
+            candidate,
+            max(min_fragment, len(candidate) // 2 + 2),
+            min_parts=2,
+        )
+        if len(sub) < 2:
+            break
+        pieces[longest_idx : longest_idx + 1] = sub
+
+    return _allocate_piece_times(start, end, pieces, timings=timings)
+
+
 def _max_chars_for_text(text: str) -> int:
-    cn_count = sum(1 for c in text if "\u3400" <= c <= "\u9fff")
-    return MAX_CHARS_CN if cn_count >= max(1, len(text) // 4) else MAX_CHARS_EN
+    return MAX_CHARS_CN if _is_cjk_dominant(text) else MAX_CHARS_EN
 
 
-def _post_process_segments(raw_segments: list) -> tuple:
+def _post_process_segments(
+    raw_segments: list,
+    *,
+    split_long_segments: bool = False,
+) -> tuple:
     """
     后处理字幕段：
     1. 规范非法或重叠的时间区间
     2. 只合并没有完整句界、持续时间 < MIN_DURATION 的相邻碎片
-    3. 保留模型识别出的完整语义句，不再按显示长度或时长硬拆
+    3. 当 split_long_segments=True（如无逐词时间戳的 Qwen3-ASR 长段）时，按标点与语意边界拆分超长段
 
     Returns: (final_segments, merge_count, split_count)
     """
@@ -142,7 +224,20 @@ def _post_process_segments(raw_segments: list) -> tuple:
         merged.append(seg)
         i += 1
 
-    final = merged
+    if split_long_segments:
+        final: List[dict] = []
+        for seg in merged:
+            pieces = split_overlong_segment(
+                seg["start"],
+                seg["end"],
+                seg["text"],
+                timings=seg.get("timings"),
+            )
+            if len(pieces) > 1:
+                split_count += len(pieces) - 1
+            final.extend(pieces)
+    else:
+        final = merged
     output = []
     for idx, seg in enumerate(final):
         output.append(

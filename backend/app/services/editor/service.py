@@ -98,6 +98,20 @@ def execute_operation(
             if locked_indices:
                 request.include_locked = True
         affected, time_changed = APPLIERS[request.operation](conn, project_id, request)
+        if affected == 0:
+            after_rows = _rows(conn, project_id)
+            if commit_saved_draft:
+                conn.execute("DELETE FROM segment_drafts WHERE project_id=?", (project_id,))
+                conn.commit()
+            else:
+                conn.rollback()
+            return {
+                "revision": revision,
+                "operation_id": None,
+                "operation": request.operation,
+                "affected_count": 0,
+                "segments": [segment_to_dict(row) for row in after_rows],
+            }
         if time_changed:
             _validate_timeline(conn, project_id)
         after_rows = _rows(conn, project_id)
