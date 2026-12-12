@@ -1101,7 +1101,7 @@ struct NativeSettingsSheet: View {
                 Circle()
                     .fill(store.connectionState == .connected ? Color.green : Color.orange)
                     .frame(width: 7.5, height: 7.5)
-                Text("本地引擎 · v\(store.health?.version ?? "0.7.0")")
+                Text("本地引擎 · v\(store.health?.version ?? "0.7.1")")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
             }

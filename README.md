@@ -1,8 +1,8 @@
-# 字幕工厂 0.7.0
+# 字幕工厂 0.7.1
 
 字幕工厂是一款面向搭载 Apple Silicon 的 Mac 的专业字幕工作台：导入本地视频或粘贴 YouTube 链接后，下载或导入到本地，选择模型与运行设备后准备音频并转写，再按需进行 AI 整理、翻译与导出。
 
-## v0.7.0 当前能力
+## v0.7.1 当前能力
 
 - 原生 macOS 26+ SwiftUI + Liquid Glass 客户端（`macos/`）：独立项目库与播放列表合集、页内展开链接导入、四圆角悬浮检查器、独立原生防闪烁设置窗口，内置进程组隔离 Python Sidecar，并支持编辑 / 样式 / 导出 / 剧场 / 全屏无缝连续播放器缩放。
 
@@ -31,9 +31,9 @@
 
 打开 http://127.0.0.1:5173/ 使用；后端为 http://127.0.0.1:8000/。启动脚本遇到占用端口会退出，不会杀死既有进程。
 
-v0.7.0 已提供 Apple Silicon 原生 App（macOS 26.0+）、DMG、App ZIP 与 SHA-256 校验文件。下载见 [GitHub 发布页](https://github.com/suyzhi/SubtitleFactory/releases/tag/v0.7.0)。
+v0.7.1 已提供 Apple Silicon 原生 App（macOS 26.0+）、DMG、App ZIP 与 SHA-256 校验文件。下载见 [GitHub 发布页](https://github.com/suyzhi/SubtitleFactory/releases/tag/v0.7.1)。
 
-v0.7.0 App 位于：
+v0.7.1 App 位于：
 
 ```text
 字幕工厂.app
@@ -48,8 +48,8 @@ open "字幕工厂.app"
 DMG 与校验文件位于仓库根目录：
 
 ```text
-字幕工厂_0.7.0_aarch64.dmg
-字幕工厂_0.7.0_aarch64.dmg.sha256
+字幕工厂_0.7.1_aarch64.dmg
+字幕工厂_0.7.1_aarch64.dmg.sha256
 ```
 
 ## 使用流程
@@ -217,4 +217,4 @@ npm run build
 
 ## 发布说明
 
-当前 v0.7.0 根目录原生 App（macOS 26.0+ Apple Silicon）/ DMG 使用本机 ad-hoc 签名，适合本机安装与测试，不代表已经完成 Apple 公证。`字幕工厂-AppStore-QA.app` 只验证沙盒产品路径，同样不可上传。公开直装分发仍需 Developer ID、公证、stapling 与 Gatekeeper 验证；Mac App Store 提交还需要正式 App ID、Mac App Distribution / Installer Distribution 证书、provisioning profile、完整 Xcode 和 App Store Connect 元数据。
+当前 v0.7.1 根目录原生 App（macOS 26.0+ Apple Silicon）/ DMG 使用本机 ad-hoc 签名，适合本机安装与测试，不代表已经完成 Apple 公证。`字幕工厂-AppStore-QA.app` 只验证沙盒产品路径，同样不可上传。公开直装分发仍需 Developer ID、公证、stapling 与 Gatekeeper 验证；Mac App Store 提交还需要正式 App ID、Mac App Distribution / Installer Distribution 证书、provisioning profile、完整 Xcode 和 App Store Connect 元数据。
