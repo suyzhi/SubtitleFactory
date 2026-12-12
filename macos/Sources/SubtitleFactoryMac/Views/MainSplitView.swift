@@ -2,44 +2,111 @@ import AppKit
 import SwiftUI
 
 private struct HeroPortalState {
-    var image: NSImage?
-    var rect: CGRect
-    var topRadius: CGFloat
-    var bottomRadius: CGFloat
-    var shadowRadius: CGFloat
+    var coverImage: NSImage?
+    var videoFrameImage: NSImage?
+    var startRect: CGRect
+    var endRect: CGRect
+    var startTopRadius: CGFloat
+    var endTopRadius: CGFloat
+    var startBottomRadius: CGFloat
+    var endBottomRadius: CGFloat
+    var startShadowRadius: CGFloat
+    var endShadowRadius: CGFloat
+    var crossfadeVideoToCover: Bool
+    var fadeOutPortalDuringFlight: Bool
+    var progress: CGFloat
     var opacity: Double
 }
 
-private struct HeroVideoPortalView: View {
+private struct HeroVideoPortalView: View, Animatable {
+    @Environment(\.colorScheme) private var colorScheme
+
     let state: HeroPortalState
+    var progress: CGFloat
+    var opacity: Double
+
+    init(state: HeroPortalState) {
+        self.state = state
+        self.progress = state.progress
+        self.opacity = state.opacity
+    }
+
+    var animatableData: AnimatablePair<CGFloat, Double> {
+        get { .init(progress, opacity) }
+        set {
+            progress = newValue.first
+            opacity = newValue.second
+        }
+    }
 
     var body: some View {
-        ZStack {
-            Color.black
+        let t = progress
+        let clampedT = min(max(t, 0), 1)
+        let x = state.startRect.minX + (state.endRect.minX - state.startRect.minX) * t
+        let y = state.startRect.minY + (state.endRect.minY - state.startRect.minY) * t
+        let w = max(state.startRect.width + (state.endRect.width - state.startRect.width) * t, 1)
+        let h = max(state.startRect.height + (state.endRect.height - state.startRect.height) * t, 1)
+        let topR = max(state.startTopRadius + (state.endTopRadius - state.startTopRadius) * clampedT, 0)
+        let botR = max(state.startBottomRadius + (state.endBottomRadius - state.startBottomRadius) * clampedT, 0)
+        let shadowR = max(state.startShadowRadius + (state.endShadowRadius - state.startShadowRadius) * clampedT, 0)
+        let videoAlpha: Double = (state.crossfadeVideoToCover && state.videoFrameImage != nil)
+            ? max(0.0, 1.0 - Double(clampedT) / 0.68)
+            : 0.0
+        let flightAlpha: Double = state.fadeOutPortalDuringFlight ? (1.0 - Double(clampedT)) : 1.0
+        let clampedOpacity = min(max(opacity * flightAlpha, 0), 1)
 
-            if let nsImg = state.image {
+        ZStack {
+            if let nsImg = state.coverImage {
                 Image(nsImage: nsImg)
                     .resizable()
                     .scaledToFill()
+                    .frame(width: w, height: h)
+                    .clipped()
             } else {
-                Image(systemName: "film.stack")
-                    .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(.white.opacity(0.45))
+                LinearGradient(
+                    colors: colorScheme == .dark
+                        ? [Color(red: 0.16, green: 0.20, blue: 0.28), Color(red: 0.10, green: 0.13, blue: 0.18)]
+                        : [Color(red: 0.87, green: 0.91, blue: 0.96), Color(red: 0.93, green: 0.95, blue: 0.98)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .overlay {
+                    Image(systemName: "film")
+                        .font(.system(size: 22, weight: .light))
+                        .foregroundStyle(.secondary.opacity(0.6))
+                }
+            }
+
+            if let videoFrame = state.videoFrameImage, videoAlpha > 0.001 {
+                ZStack {
+                    Color(white: 0.06)
+                    Image(nsImage: videoFrame)
+                        .resizable()
+                        .scaledToFit()
+                }
+                .frame(width: w, height: h)
+                .clipped()
+                .opacity(videoAlpha)
             }
         }
-        .frame(width: state.rect.width, height: state.rect.height)
+        .frame(width: w, height: h)
         .clipShape(
             UnevenRoundedRectangle(
-                topLeadingRadius: state.topRadius,
-                bottomLeadingRadius: state.bottomRadius,
-                bottomTrailingRadius: state.bottomRadius,
-                topTrailingRadius: state.topRadius,
+                topLeadingRadius: topR,
+                bottomLeadingRadius: botR,
+                bottomTrailingRadius: botR,
+                topTrailingRadius: topR,
                 style: .continuous
             )
         )
-        .shadow(color: .black.opacity(0.24), radius: state.shadowRadius, x: 0, y: 10)
-        .opacity(state.opacity)
-        .offset(x: state.rect.minX, y: state.rect.minY)
+        .shadow(
+            color: .black.opacity(shadowR > 0.25 ? 0.22 * min(shadowR / 20.0, 1.0) : 0),
+            radius: shadowR,
+            x: 0,
+            y: shadowR * 0.42
+        )
+        .opacity(clampedOpacity)
+        .offset(x: x, y: y)
     }
 }
 
@@ -54,6 +121,9 @@ struct MainSplitView: View {
     @State private var geometryTracker = HeroGeometryTracker()
     @State private var heroPortal: HeroPortalState?
     @State private var heroTask: Task<Void, Never>?
+    @State private var heroFallbackTask: Task<Void, Never>?
+    @State private var activeHeroFlightID = UUID()
+    @State private var completedHeroFlightID: UUID?
     @State private var isTaskHudCollapsed: Bool = false
     @State private var showHomeTasksPopover: Bool = false
 
@@ -69,6 +139,7 @@ struct MainSplitView: View {
 
                 let isLibraryInteractive = displayedProject == nil && !isStudioPresented && !isHeroFlightActive
                 LibraryHomeView(isInteractive: isLibraryInteractive)
+                    .coordinateSpace(name: "libraryHomeSpace")
                     .scaleEffect(isStudioPresented ? 0.972 : 1.0)
                     .opacity(isStudioPresented ? 0.0 : 1.0)
                     .allowsHitTesting(isLibraryInteractive)
@@ -236,20 +307,36 @@ struct MainSplitView: View {
 
     private func startHeroOpen(for project: Project, in containerSize: CGSize) {
         heroTask?.cancel()
+        heroFallbackTask?.cancel()
+        let flightID = UUID()
+        activeHeroFlightID = flightID
+        completedHeroFlightID = nil
         NSApp.keyWindow?.makeFirstResponder(nil)
-        let startRect = geometryTracker.coverFrames[project.id] ?? defaultCenterCardRect(in: containerSize)
+
+        let startSnap = geometryTracker.coverSnapshot(for: project.id)
         let isList = store.compactListMode
+        let startRect = startSnap?.rect ?? defaultCenterCardRect(in: containerSize)
+        let startTopR = startSnap?.topRadius ?? (isList ? 9 : 16)
+        let startBotR = startSnap?.bottomRadius ?? (isList ? 9 : 0)
         let cachedThumb = store.cachedThumbnailImage(for: project)
 
         displayedProject = project
         isHeroFlightActive = true
         store.heroHiddenProjectId = project.id
         heroPortal = HeroPortalState(
-            image: cachedThumb,
-            rect: startRect,
-            topRadius: isList ? 9 : 16,
-            bottomRadius: isList ? 9 : 0,
-            shadowRadius: 12,
+            coverImage: cachedThumb,
+            videoFrameImage: nil,
+            startRect: startRect,
+            endRect: startRect,
+            startTopRadius: startTopR,
+            endTopRadius: startTopR,
+            startBottomRadius: startBotR,
+            endBottomRadius: startBotR,
+            startShadowRadius: 10,
+            endShadowRadius: 20,
+            crossfadeVideoToCover: false,
+            fadeOutPortalDuringFlight: false,
+            progress: 0.0,
             opacity: 1.0
         )
 
@@ -257,38 +344,57 @@ struct MainSplitView: View {
             let thumbURL = store.thumbnailURL(for: project)
             Task { @MainActor in
                 if let loaded = await store.loadThumbnailImage(primaryURL: thumbURL),
-                   displayedProject?.id == project.id {
-                    heroPortal?.image = loaded
+                   activeHeroFlightID == flightID {
+                    heroPortal?.coverImage = loaded
                 }
             }
         }
 
         heroTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 22_000_000)
-            guard !Task.isCancelled else { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            guard !Task.isCancelled, activeHeroFlightID == flightID else { return }
 
             let targetRect = geometryTracker.studioVideoRect.width > 10
                 ? geometryTracker.studioVideoRect
                 : fallbackStudioVideoRect(in: containerSize)
+            let targetCorners = geometryTracker.studioVideoRect.width > 10
+                ? geometryTracker.studioVideoCorners
+                : (top: CGFloat(18), bottom: CGFloat(0))
 
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+            heroPortal?.endRect = targetRect
+            heroPortal?.endTopRadius = targetCorners.top
+            heroPortal?.endBottomRadius = targetCorners.bottom
+
+            withAnimation(.spring(response: 0.40, dampingFraction: 0.96), completionCriteria: .logicallyComplete) {
                 isStudioPresented = true
-                heroPortal?.rect = targetRect
-                heroPortal?.topRadius = 18
-                heroPortal?.bottomRadius = 0
-                heroPortal?.shadowRadius = 24
+                heroPortal?.progress = 1.0
+            } completion: {
+                finishHeroOpenHandoff(flightID: flightID)
             }
 
-            try? await Task.sleep(nanoseconds: 390_000_000)
-            guard !Task.isCancelled else { return }
-            isHeroFlightActive = false
-            NSApp.keyWindow?.makeFirstResponder(nil)
-            withAnimation(.easeOut(duration: 0.12)) {
-                heroPortal?.opacity = 0
+            // Deterministic safety fallback in case SwiftUI drops `withAnimation` completion.
+            heroFallbackTask?.cancel()
+            heroFallbackTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 460_000_000)
+                guard !Task.isCancelled, activeHeroFlightID == flightID else { return }
+                finishHeroOpenHandoff(flightID: flightID)
             }
+        }
+    }
 
+    private func finishHeroOpenHandoff(flightID: UUID) {
+        guard activeHeroFlightID == flightID, completedHeroFlightID != flightID else { return }
+        completedHeroFlightID = flightID
+        heroFallbackTask?.cancel()
+        heroFallbackTask = nil
+        isHeroFlightActive = false
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        withAnimation(.easeOut(duration: 0.12)) {
+            heroPortal?.opacity = 0
+        }
+        heroTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 130_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, activeHeroFlightID == flightID else { return }
             heroPortal = nil
             store.heroHiddenProjectId = nil
         }
@@ -296,73 +402,140 @@ struct MainSplitView: View {
 
     private func startHeroClose(for project: Project, in containerSize: CGSize) {
         heroTask?.cancel()
+        heroFallbackTask?.cancel()
+        let flightID = UUID()
+        activeHeroFlightID = flightID
+        completedHeroFlightID = nil
         NSApp.keyWindow?.makeFirstResponder(nil)
+
+        let capturedVideoFrame = geometryTracker.captureStudioVideoFrame?()
         let startRect = geometryTracker.studioVideoRect.width > 10
             ? geometryTracker.studioVideoRect
             : fallbackStudioVideoRect(in: containerSize)
-        let isList = store.compactListMode
+        let startCorners = geometryTracker.studioVideoRect.width > 10
+            ? geometryTracker.studioVideoCorners
+            : (top: CGFloat(18), bottom: CGFloat(0))
         let cachedThumb = store.cachedThumbnailImage(for: project)
 
+        // Frame 0: mount portal synchronously at exact studio video rect & paused frame before animating.
         isHeroFlightActive = true
         store.heroHiddenProjectId = project.id
         heroPortal = HeroPortalState(
-            image: cachedThumb,
-            rect: startRect,
-            topRadius: 18,
-            bottomRadius: 0,
-            shadowRadius: 24,
+            coverImage: cachedThumb,
+            videoFrameImage: capturedVideoFrame,
+            startRect: startRect,
+            endRect: startRect,
+            startTopRadius: startCorners.top,
+            endTopRadius: startCorners.top,
+            startBottomRadius: startCorners.bottom,
+            endBottomRadius: startCorners.bottom,
+            startShadowRadius: 16,
+            endShadowRadius: 0,
+            crossfadeVideoToCover: capturedVideoFrame != nil,
+            fadeOutPortalDuringFlight: false,
+            progress: 0.0,
             opacity: 1.0
         )
 
-        let destRect = geometryTracker.coverFrames[project.id]
-        if let destRect, destRect.width > 10 {
-            withAnimation(.spring(response: 0.40, dampingFraction: 0.86)) {
-                isStudioPresented = false
-                heroPortal?.rect = destRect
-                heroPortal?.topRadius = isList ? 9 : 16
-                heroPortal?.bottomRadius = isList ? 9 : 0
-                heroPortal?.shadowRadius = 8
+        if cachedThumb == nil {
+            let thumbURL = store.thumbnailURL(for: project)
+            Task { @MainActor in
+                if let loaded = await store.loadThumbnailImage(primaryURL: thumbURL),
+                   activeHeroFlightID == flightID {
+                    heroPortal?.coverImage = loaded
+                }
+            }
+        }
+
+        // If target card is currently hidden (collapsed/offscreen/other tab), silently reveal & scroll it
+        // inside the still-invisible LibraryHomeView before starting the hero flight.
+        var needsRevealWait = false
+        if geometryTracker.visibleCoverSnapshot(for: project.id, fallbackViewportSize: containerSize) == nil {
+            needsRevealWait = store.ensureProjectVisibleInLibrary(project)
+        }
+
+        heroTask = Task { @MainActor in
+            // Always yield at least one display frame so SwiftUI commits heroPortal at startRect
+            // (prevents same-tick @State coalescing). Wait slightly longer if silently scrolling/uncollapsing.
+            let maxAttempts = needsRevealWait ? 7 : 1
+            var resolvedDest: CoverGeometrySnapshot? = nil
+            for _ in 0..<maxAttempts {
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                guard !Task.isCancelled, activeHeroFlightID == flightID else { return }
+                if let snap = geometryTracker.visibleCoverSnapshot(for: project.id, fallbackViewportSize: containerSize) {
+                    resolvedDest = snap
+                    break
+                }
+            }
+            if resolvedDest == nil {
+                resolvedDest = geometryTracker.visibleCoverSnapshot(for: project.id, fallbackViewportSize: containerSize)
             }
 
-            heroTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 380_000_000)
-                guard !Task.isCancelled else { return }
-                store.heroHiddenProjectId = nil
-                withAnimation(.easeOut(duration: 0.10)) {
-                    heroPortal?.opacity = 0
+            if let dest = resolvedDest {
+                heroPortal?.endRect = dest.rect
+                heroPortal?.endTopRadius = dest.topRadius
+                heroPortal?.endBottomRadius = dest.bottomRadius
+                heroPortal?.fadeOutPortalDuringFlight = false
+
+                // Single unified animation driving geometry, corners, shadow, and videoFrame->cover crossfade.
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.96), completionCriteria: .logicallyComplete) {
+                    isStudioPresented = false
+                    heroPortal?.progress = 1.0
+                } completion: {
+                    finishHeroCloseHandoff(flightID: flightID)
                 }
 
-                try? await Task.sleep(nanoseconds: 110_000_000)
-                guard !Task.isCancelled else { return }
-                heroPortal = nil
-                isHeroFlightActive = false
-                displayedProject = nil
-                store.finishClosingProject()
-            }
-        } else {
-            let fallbackDest = CGRect(
-                x: startRect.midX - 140,
-                y: startRect.midY - 79,
-                width: 280,
-                height: 158
-            )
-            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                isStudioPresented = false
-                heroPortal?.rect = fallbackDest
-                heroPortal?.topRadius = 16
-                heroPortal?.bottomRadius = 16
-                heroPortal?.opacity = 0
-            }
+                // Deterministic safety fallback so Library interactivity can NEVER deadlock if completion is skipped.
+                heroFallbackTask?.cancel()
+                heroFallbackTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    guard !Task.isCancelled, activeHeroFlightID == flightID else { return }
+                    finishHeroCloseHandoff(flightID: flightID)
+                }
+            } else {
+                let fallbackDest = CGRect(
+                    x: startRect.midX - 140,
+                    y: startRect.midY - 79,
+                    width: 280,
+                    height: 158
+                )
+                heroPortal?.endRect = fallbackDest
+                heroPortal?.endTopRadius = 16
+                heroPortal?.endBottomRadius = 16
+                heroPortal?.fadeOutPortalDuringFlight = true
 
-            heroTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 370_000_000)
-                guard !Task.isCancelled else { return }
-                heroPortal = nil
-                store.heroHiddenProjectId = nil
-                isHeroFlightActive = false
-                displayedProject = nil
-                store.finishClosingProject()
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.96), completionCriteria: .logicallyComplete) {
+                    isStudioPresented = false
+                    heroPortal?.progress = 1.0
+                } completion: {
+                    finishHeroCloseHandoff(flightID: flightID)
+                }
+
+                heroFallbackTask?.cancel()
+                heroFallbackTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 430_000_000)
+                    guard !Task.isCancelled, activeHeroFlightID == flightID else { return }
+                    finishHeroCloseHandoff(flightID: flightID)
+                }
             }
+        }
+    }
+
+    private func finishHeroCloseHandoff(flightID: UUID) {
+        guard activeHeroFlightID == flightID, completedHeroFlightID != flightID else { return }
+        completedHeroFlightID = flightID
+        heroFallbackTask?.cancel()
+        heroFallbackTask = nil
+        // Make the pixel-identical underlying cover opaque while the settled portal is still on top,
+        // then remove the portal on the next display tick for a completely flash-free handoff.
+        store.heroHiddenProjectId = nil
+        heroTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            guard !Task.isCancelled, activeHeroFlightID == flightID else { return }
+            heroPortal = nil
+            isHeroFlightActive = false
+            displayedProject = nil
+            store.finishClosingProject()
         }
     }
 

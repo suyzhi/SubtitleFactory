@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import CoreImage
 import SwiftUI
 
 final class PlayerLayerNSView: NSView {
@@ -249,6 +250,10 @@ final class PlayerController: ObservableObject {
     private var sortedSegments: [SubtitleSegment] = []
     private var loadedURL: URL?
     private var loadedFileSignature: String?
+    private var videoOutput: AVPlayerItemVideoOutput?
+    private var videoPreferredTransform: CGAffineTransform = .identity
+    private var hasPlayableVideoTrack: Bool = false
+    private static let frameCaptureContext = CIContext(options: [.useSoftwareRenderer: false])
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var isScrubbing = false
@@ -371,6 +376,9 @@ final class PlayerController: ObservableObject {
 
         loadedURL = url
         loadedFileSignature = nextSig
+        videoOutput = nil
+        videoPreferredTransform = .identity
+        hasPlayableVideoTrack = false
         timeModel.currentTime = 0
         timeModel.duration = 0
         videoAspectRatio = 16.0 / 9.0
@@ -383,6 +391,12 @@ final class PlayerController: ObservableObject {
         }
         compatibilityState = .checking
         let item = AVPlayerItem(url: url)
+        let outputAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+        ]
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: outputAttrs)
+        item.add(output)
+        videoOutput = output
         itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             let status = item.status
             let dur = item.duration.seconds
@@ -423,6 +437,8 @@ final class PlayerController: ObservableObject {
                 let videoTracks = tracks.filter { $0.mediaType == .video }
                 var hasUndecodableVideo = false
                 var detectedAspectRatio: CGFloat?
+                var detectedTransform: CGAffineTransform = .identity
+                let hasDecodableVideoCandidate = !videoTracks.isEmpty
                 for track in videoTracks {
                     let decodable = try await track.load(.isDecodable)
                     if Task.isCancelled { return }
@@ -433,6 +449,7 @@ final class PlayerController: ObservableObject {
                     if detectedAspectRatio == nil,
                        let naturalSize = try? await track.load(.naturalSize),
                        let transform = try? await track.load(.preferredTransform) {
+                        detectedTransform = transform
                         let oriented = naturalSize.applying(transform)
                         let w = abs(oriented.width)
                         let h = abs(oriented.height)
@@ -443,6 +460,8 @@ final class PlayerController: ObservableObject {
                 }
                 let durationSeconds = assetDuration?.seconds
                 let finalAspectRatio = detectedAspectRatio
+                let finalTransform = detectedTransform
+                let finalHasPlayableVideo = hasDecodableVideoCandidate && !hasUndecodableVideo
                 let incompatibleDetected = hasUndecodableVideo || (!tracks.isEmpty && !isPlayable)
                 await MainActor.run { [weak self] in
                     guard let self, self.loadedURL == url else { return }
@@ -452,6 +471,8 @@ final class PlayerController: ObservableObject {
                     if let finalAspectRatio {
                         self.videoAspectRatio = finalAspectRatio
                     }
+                    self.videoPreferredTransform = finalTransform
+                    self.hasPlayableVideoTrack = finalHasPlayableVideo
                     if incompatibleDetected {
                         self.compatibilityState = .incompatible("当前视频编码（如 VP9 / WebM）不支持 macOS 原生硬件直解")
                         self.onIncompatibleVideoDetected?(url)
@@ -537,6 +558,59 @@ final class PlayerController: ObservableObject {
 
     func setScrubbing(_ active: Bool) {
         isScrubbing = active
+    }
+
+    /// Synchronously captures the currently displayed video frame for smooth hero-close takeoff.
+    /// Returns `nil` for audio-only, incompatible, or unready media so callers cleanly fall back to cover art.
+    func captureCurrentFrame(isAudioOnly: Bool = false) -> NSImage? {
+        guard !isAudioOnly,
+              let item = player.currentItem,
+              item.status == .readyToPlay else {
+            return nil
+        }
+        if case .incompatible = compatibilityState {
+            return nil
+        }
+        let pres = item.presentationSize
+        guard hasPlayableVideoTrack || (pres.width > 16 && pres.height > 16) else {
+            return nil
+        }
+        let current = item.currentTime()
+        let queryTime: CMTime = (current.isValid && !current.isIndefinite)
+            ? current
+            : CMTime(seconds: max(timeModel.currentTime, 0), preferredTimescale: 600)
+
+        let needsRotationFix: Bool = {
+            guard videoPreferredTransform != .identity, pres.width > 16, pres.height > 16 else { return false }
+            return abs(videoPreferredTransform.b) > 0.1 || abs(videoPreferredTransform.c) > 0.1
+        }()
+
+        if !needsRotationFix, let output = videoOutput {
+            let hostItemTime = output.itemTime(forHostTime: CACurrentMediaTime())
+            let candidates: [CMTime] = [queryTime, hostItemTime]
+            for t in candidates where t.isValid && !t.isIndefinite {
+                if let pb = output.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) {
+                    let ciImage = CIImage(cvPixelBuffer: pb)
+                    if let cgImage = Self.frameCaptureContext.createCGImage(ciImage, from: ciImage.extent) {
+                        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                    }
+                }
+            }
+        }
+
+        // Fast fallback for paused/scrubbed local videos when videoOutput has no buffered frame
+        // (or rotated portrait video requiring preferred track transform).
+        if let url = loadedURL, url.isFileURL {
+            let generator = AVAssetImageGenerator(asset: item.asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 960, height: 540)
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
+            if let cgImage = try? generator.copyCGImage(at: queryTime, actualTime: nil) {
+                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            }
+        }
+        return nil
     }
 }
 
@@ -735,7 +809,14 @@ struct NativePlayerView: View {
         } action: { rect in
             if rect.width > 1 && rect.height > 1 {
                 geometryTracker.studioVideoRect = rect
+                geometryTracker.studioVideoCorners = (top: stageTopCornerRadius, bottom: stageBottomCornerRadius)
             }
+        }
+        .onChange(of: stageTopCornerRadius) { _, nextTop in
+            geometryTracker.studioVideoCorners = (top: nextTop, bottom: stageBottomCornerRadius)
+        }
+        .onChange(of: stageBottomCornerRadius) { _, nextBottom in
+            geometryTracker.studioVideoCorners = (top: stageTopCornerRadius, bottom: nextBottom)
         }
         .overlay(alignment: .bottom) {
             if let seg = activeSegment, styleConfig.overlayMode != .off, !hideVideoCanvas {

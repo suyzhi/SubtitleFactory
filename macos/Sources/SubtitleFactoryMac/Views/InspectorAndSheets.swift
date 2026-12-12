@@ -1012,13 +1012,13 @@ struct NativeSettingsSheet: View {
         }
         .frame(width: 860, height: 636)
         .overlay(alignment: .bottom) {
-            if let toast = store.toastBanner {
+            if let toast = store.settingsToastBanner {
                 ToastBannerView(banner: toast)
                     .padding(.horizontal, 20)
                     .padding(.bottom, 16)
             }
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.toastBanner?.id)
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: store.settingsToastBanner?.id)
         .onAppear {
             if let firstReady = store.aiProviders.first(where: \.hasApiKey) ?? store.aiProviders.first {
                 selectedProviderId = firstReady.providerId
@@ -1803,14 +1803,16 @@ struct NativeSettingsSheet: View {
                                         baseUrl: base,
                                         model: mdl,
                                         apiKey: key,
-                                        thinkingEnabled: thinking
+                                        thinkingEnabled: thinking,
+                                        silent: true,
+                                        toastTarget: .settings
                                     )
                                     guard saved else {
                                         isTestingAI = false
                                         return
                                     }
                                     draftApiKey = ""
-                                    await store.testAIProvider(providerId: pid)
+                                    await store.testAIProvider(providerId: pid, toastTarget: .settings)
                                     isTestingAI = false
                                 }
                             }
@@ -1951,7 +1953,7 @@ struct NativeSettingsSheet: View {
                         .fixedSize()
                 } else {
                     Button("恢复自动推荐") {
-                        store.resetToAutoModel()
+                        store.resetToAutoModel(toastTarget: .settings)
                     }
                     .buttonStyle(.glass)
                     .tint(nil)
@@ -2036,23 +2038,29 @@ struct NativeSettingsSheet: View {
                                 subtitle: formattedModelSubtitle(model),
                                 prepareTask: store.activeModelPrepareTask(for: model.id),
                                 onDownload: { runtimeId in
-                                    Task { await store.prepareTranscriptionModel(model, runtime: runtimeId) }
+                                    Task {
+                                        await store.prepareTranscriptionModel(
+                                            model,
+                                            runtime: runtimeId,
+                                            toastTarget: .settings
+                                        )
+                                    }
                                 },
                                 onPauseResumeTask: { taskId, isPaused in
                                     Task {
                                         if isPaused {
-                                            await store.resumeTask(taskId)
+                                            await store.resumeTask(taskId, toastTarget: .settings)
                                         } else {
-                                            await store.pauseTask(taskId)
+                                            await store.pauseTask(taskId, toastTarget: .settings)
                                         }
                                     }
                                 },
                                 onCancelTask: { taskId in
-                                    Task { await store.cancelTask(taskId) }
+                                    Task { await store.cancelTask(taskId, toastTarget: .settings) }
                                 },
                                 onSelect: {
                                     store.selectTranscriptionModel(model.id)
-                                    store.showToast("已设默认转写模型：\(model.name)", severity: .success)
+                                    store.showToast("已设默认转写模型：\(model.name)", severity: .success, target: .settings)
                                 }
                             )
 

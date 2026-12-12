@@ -1042,10 +1042,20 @@ enum ToastSeverity: Equatable {
     case info
 }
 
+enum ToastTarget: Equatable {
+    case main
+    case settings
+}
+
 struct ToastBanner: Equatable, Identifiable {
     let id = UUID()
     let message: String
     let severity: ToastSeverity
+}
+
+struct LibraryScrollRevealRequest: Equatable {
+    let id = UUID()
+    let projectId: String
 }
 
 struct AppSettingsPayload: Codable {

@@ -53,6 +53,7 @@ final class BackendStore: ObservableObject {
     @Published var isTheaterMode: Bool = false
     @Published var isPlayerFullscreen: Bool = false
     @Published var heroHiddenProjectId: String? = nil
+    @Published var libraryScrollRevealRequest: LibraryScrollRevealRequest? = nil
     @Published var searchQuery: String = "" {
         didSet { rebuildLibraryDerivedState() }
     }
@@ -129,6 +130,7 @@ final class BackendStore: ObservableObject {
     @Published var pendingCloudConsent: CloudConsentRequest?
 
     @Published var toastBanner: ToastBanner?
+    @Published var settingsToastBanner: ToastBanner?
     var toastMessage: String? { toastBanner?.message }
     @Published var isBusyOperation: Bool = false
     @Published var busyHint: String?
@@ -157,6 +159,7 @@ final class BackendStore: ObservableObject {
     private var lastObservedDraftCount: Int = 0
     private var cancelledAutoTranscodeProjects: Set<String> = []
     private var toastTask: Task<Void, Never>?
+    private var settingsToastTask: Task<Void, Never>?
     private let imageCache = NSCache<NSString, NSImage>()
     private var inFlightThumbnails: [String: Task<NSImage?, Never>] = [:]
     private var segmentsCache: [String: [SubtitleSegment]] = [:]
@@ -595,7 +598,7 @@ final class BackendStore: ObservableObject {
         return (model.id, runtimeId.isEmpty ? "auto" : runtimeId)
     }
 
-    func resetToAutoModel() {
+    func resetToAutoModel(toastTarget: ToastTarget = .main) {
         suppressSettingsSync = true
         selectedModelId = "auto"
         if let eff = effectiveModel(for: selectedSourceLanguage) {
@@ -610,7 +613,7 @@ final class BackendStore: ObservableObject {
         UserDefaults.standard.set(selectedRuntimeId, forKey: Self.defaultRuntimeDefaultsKey)
         UserDefaults.standard.set(transcriptionRuntimeByModel, forKey: Self.runtimeByModelDefaultsKey)
         scheduleAppSettingsSync()
-        showToast("已恢复自动推荐转写模型", severity: .success)
+        showToast("已恢复自动推荐转写模型", severity: .success, target: toastTarget)
     }
 
     func selectTranscriptionModel(_ modelId: String, runtime: String? = nil) {
@@ -751,14 +754,31 @@ final class BackendStore: ObservableObject {
         }
     }
 
-    func showToast(_ message: String, severity: ToastSeverity = .success, durationSeconds: Double = 3.0) {
+    func showToast(
+        _ message: String,
+        severity: ToastSeverity = .success,
+        durationSeconds: Double = 3.0,
+        target: ToastTarget = .main
+    ) {
         let cleanMessage = sanitizeUserFacingMessage(message)
-        toastBanner = ToastBanner(message: cleanMessage.isEmpty ? message : cleanMessage, severity: severity)
-        toastTask?.cancel()
-        toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(durationSeconds * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            self?.toastBanner = nil
+        let banner = ToastBanner(message: cleanMessage.isEmpty ? message : cleanMessage, severity: severity)
+        switch target {
+        case .main:
+            toastBanner = banner
+            toastTask?.cancel()
+            toastTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(durationSeconds * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.toastBanner = nil
+            }
+        case .settings:
+            settingsToastBanner = banner
+            settingsToastTask?.cancel()
+            settingsToastTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(durationSeconds * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.settingsToastBanner = nil
+            }
         }
     }
 
@@ -1539,7 +1559,10 @@ final class BackendStore: ObservableObject {
 
         if finished.contains(where: { $0.type == "prepare_model" && $0.status == "success" }) {
             await refreshModels()
-            showToast("模型下载完成，现已就绪", severity: .success)
+            let target: ToastTarget = (NSApp.keyWindow?.identifier?.rawValue == "subtitle-factory-settings-window")
+                ? .settings
+                : .main
+            showToast("模型下载完成，现已就绪", severity: .success, target: target)
         }
 
         let succeededRenders = finished.filter { $0.type == "render" && $0.status == "success" }
@@ -1664,9 +1687,8 @@ final class BackendStore: ObservableObject {
 
     func closeActiveProject() {
         activeProject = nil
-        // Keep `segments` frozen during hero-close transition to prevent empty-state flash;
-        // `finishClosingProject()` clears them once the transition finishes.
-        inspectorVisible = false
+        // Keep `segments` and `inspectorVisible` frozen during hero-close transition to prevent
+        // empty-state flash or studio horizontal layout jump; `finishClosingProject()` clears them once done.
         isPlayerFullscreen = false
         isTheaterMode = false
         selectedSourceLanguage = defaultSourceLanguage
@@ -1679,10 +1701,46 @@ final class BackendStore: ObservableObject {
 
     func finishClosingProject() {
         guard activeProject == nil else { return }
+        inspectorVisible = false
         segments = []
         qualityIssues = []
         pendingCandidates = []
         jumpSegmentRequest = nil
+    }
+
+    /// Ensures the given project's card is mounted and scrolled into view in `LibraryHomeView`
+    /// while the library is still invisible behind the studio hero portal.
+    @discardableResult
+    func ensureProjectVisibleInLibrary(_ project: Project) -> Bool {
+        if let pair = findPlaylistItem(forProjectId: project.id) {
+            if libraryTab == .trash {
+                libraryTab = .projects
+            }
+            let inFiltered = derivedFilteredPlaylists.contains { entry in
+                entry.detail.batch.id == pair.batchId && entry.items.contains { $0.project?.id == project.id }
+            }
+            guard inFiltered else { return false }
+            collapsedPlaylistIds.remove(pair.batchId)
+            expandedPlaylistIds.insert(pair.batchId)
+            libraryScrollRevealRequest = LibraryScrollRevealRequest(projectId: project.id)
+            return true
+        }
+
+        if projects.contains(where: { $0.id == project.id }) {
+            if libraryTab != .projects {
+                libraryTab = .projects
+            }
+            guard let section = derivedGroupedSections.first(where: { sec in
+                sec.projects.contains { $0.id == project.id }
+            }) else {
+                return false
+            }
+            collapsedGroups.remove(section.key)
+            libraryScrollRevealRequest = LibraryScrollRevealRequest(projectId: project.id)
+            return true
+        }
+
+        return false
     }
 
     func setTargetLanguage(_ code: String, for project: Project? = nil) async {
@@ -2141,7 +2199,7 @@ final class BackendStore: ObservableObject {
         rebuildTaskDerivedState()
     }
 
-    func pauseTask(_ taskId: String) async {
+    func pauseTask(_ taskId: String, toastTarget: ToastTarget = .main) async {
         let previousSnapshot = globalTasks
         if let idx = globalTasks.firstIndex(where: { $0.id == taskId }) {
             globalTasks[idx].status = "paused"
@@ -2155,16 +2213,16 @@ final class BackendStore: ObservableObject {
             let updated: TaskStatus = try await requestJSON("/api/tasks/\(taskId)/pause", method: "POST", body: [:])
             applySingleTaskSnapshot(updated)
             wakePolling()
-            showToast("任务已暂停", severity: .info, durationSeconds: 1.6)
+            showToast("任务已暂停", severity: .info, durationSeconds: 1.6, target: toastTarget)
         } catch {
             globalTasks = previousSnapshot
             rebuildTaskDerivedState()
             await refreshGlobalTasks(forceFull: true)
-            showToast("暂停失败：\(error.localizedDescription)", severity: .error)
+            showToast("暂停失败：\(error.localizedDescription)", severity: .error, target: toastTarget)
         }
     }
 
-    func resumeTask(_ taskId: String) async {
+    func resumeTask(_ taskId: String, toastTarget: ToastTarget = .main) async {
         let previousSnapshot = globalTasks
         if let idx = globalTasks.firstIndex(where: { $0.id == taskId }) {
             globalTasks[idx].status = "running"
@@ -2177,16 +2235,16 @@ final class BackendStore: ObservableObject {
             let updated: TaskStatus = try await requestJSON("/api/tasks/\(taskId)/resume", method: "POST", body: [:])
             applySingleTaskSnapshot(updated)
             wakePolling()
-            showToast("任务已继续", severity: .success, durationSeconds: 1.6)
+            showToast("任务已继续", severity: .success, durationSeconds: 1.6, target: toastTarget)
         } catch {
             globalTasks = previousSnapshot
             rebuildTaskDerivedState()
             await refreshGlobalTasks(forceFull: true)
-            showToast("继续失败：\(error.localizedDescription)", severity: .error)
+            showToast("继续失败：\(error.localizedDescription)", severity: .error, target: toastTarget)
         }
     }
 
-    func cancelTask(_ taskId: String) async {
+    func cancelTask(_ taskId: String, toastTarget: ToastTarget = .main) async {
         let previousSnapshot = globalTasks
         if let target = globalTasks.first(where: { $0.id == taskId }), target.type == "transcode_video" {
             cancelledAutoTranscodeProjects.insert(target.projectId)
@@ -2201,12 +2259,12 @@ final class BackendStore: ObservableObject {
             let updated: TaskStatus = try await requestJSON("/api/tasks/\(taskId)/cancel", method: "POST", body: [:])
             applySingleTaskSnapshot(updated)
             wakePolling()
-            showToast("任务已终止", severity: .info, durationSeconds: 1.6)
+            showToast("任务已终止", severity: .info, durationSeconds: 1.6, target: toastTarget)
         } catch {
             globalTasks = previousSnapshot
             rebuildTaskDerivedState()
             await refreshGlobalTasks(forceFull: true)
-            showToast("终止失败：\(error.localizedDescription)", severity: .error)
+            showToast("终止失败：\(error.localizedDescription)", severity: .error, target: toastTarget)
         }
     }
 
@@ -2246,7 +2304,9 @@ final class BackendStore: ObservableObject {
         baseUrl: String,
         model: String,
         apiKey: String,
-        thinkingEnabled: Bool
+        thinkingEnabled: Bool,
+        silent: Bool = false,
+        toastTarget: ToastTarget = .settings
     ) async -> Bool {
         var payload: [String: Any] = [
             "base_url": baseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2270,15 +2330,17 @@ final class BackendStore: ObservableObject {
                 aiProviders[idx] = merged
                 displayName = merged.name
             }
-            showToast("已保存 \(displayName) 配置", severity: .success)
+            if !silent {
+                showToast("已保存 \(displayName) 配置", severity: .success, target: toastTarget)
+            }
             return true
         } catch {
-            showToast("保存失败：\(error.localizedDescription)", severity: .error)
+            showToast("保存失败：\(error.localizedDescription)", severity: .error, target: toastTarget)
             return false
         }
     }
 
-    func testAIProvider(providerId: String) async {
+    func testAIProvider(providerId: String, toastTarget: ToastTarget = .settings) async {
         aiProviderTestErrors.removeValue(forKey: providerId)
         do {
             let resp: AIProviderTestResponse = try await requestJSON(
@@ -2292,16 +2354,21 @@ final class BackendStore: ObservableObject {
                 aiProviders[idx] = merged
                 displayName = merged.name
             }
-            showToast("\(displayName) 连接正常 (\(resp.latencyMs) ms)", severity: .success)
+            showToast("\(displayName) 连接正常 (\(resp.latencyMs) ms)", severity: .success, target: toastTarget)
         } catch {
             let msg = sanitizeUserFacingMessage(error.localizedDescription)
             aiProviderTestErrors[providerId] = msg
             await refreshAIProviders()
-            showToast("连接测试失败：\(msg)", severity: .error, durationSeconds: 4.5)
+            showToast("连接测试失败：\(msg)", severity: .error, durationSeconds: 4.5, target: toastTarget)
         }
     }
 
-    func saveAIAssignments(cleanId: String, translateId: String, contentId: String) async {
+    func saveAIAssignments(
+        cleanId: String,
+        translateId: String,
+        contentId: String,
+        toastTarget: ToastTarget = .settings
+    ) async {
         do {
             try await requestVoid(
                 "/api/settings/ai/assignments",
@@ -2317,9 +2384,9 @@ final class BackendStore: ObservableObject {
                 translateProviderId: translateId,
                 contentProviderId: contentId
             )
-            showToast("已更新 AI 任务分配", severity: .success, durationSeconds: 1.8)
+            showToast("已更新 AI 任务分配", severity: .success, durationSeconds: 1.8, target: toastTarget)
         } catch {
-            showToast("更新分配失败：\(error.localizedDescription)", severity: .error)
+            showToast("更新分配失败：\(error.localizedDescription)", severity: .error, target: toastTarget)
         }
     }
 
@@ -2806,9 +2873,13 @@ final class BackendStore: ObservableObject {
         }
     }
 
-    func prepareTranscriptionModel(_ model: TranscriptionModelInfo, runtime: String? = nil) async {
+    func prepareTranscriptionModel(
+        _ model: TranscriptionModelInfo,
+        runtime: String? = nil,
+        toastTarget: ToastTarget = .main
+    ) async {
         if activeModelPrepareTask(for: model.id) != nil {
-            showToast("模型「\(model.name)」正在下载中", severity: .info)
+            showToast("模型「\(model.name)」正在下载中", severity: .info, target: toastTarget)
             return
         }
         let targetRuntime = runtime ?? model.preferredDownloadRuntimeId
@@ -2827,9 +2898,9 @@ final class BackendStore: ObservableObject {
             await refreshGlobalTasks(forceFull: true)
             wakePolling()
             let rtName = model.runtimes?.first(where: { $0.id == targetRuntime })?.name ?? targetRuntime
-            showToast("已开始下载模型：\(model.name)（\(rtName)）", severity: .info)
+            showToast("已开始下载模型：\(model.name)（\(rtName)）", severity: .info, target: toastTarget)
         } catch {
-            showToast("模型下载启动失败：\(error.localizedDescription)", severity: .error)
+            showToast("模型下载启动失败：\(error.localizedDescription)", severity: .error, target: toastTarget)
         }
     }
 

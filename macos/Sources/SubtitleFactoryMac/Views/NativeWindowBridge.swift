@@ -1,9 +1,149 @@
 import AppKit
 import SwiftUI
 
+struct CoverGeometrySnapshot {
+    var rect: CGRect
+    var topRadius: CGFloat
+    var bottomRadius: CGFloat
+}
+
 final class HeroGeometryTracker: @unchecked Sendable {
-    var coverFrames: [String: CGRect] = [:]
+    private struct TrackedCoverEntry {
+        let token: UUID
+        let snapshot: CoverGeometrySnapshot
+    }
+
+    private var entries: [String: TrackedCoverEntry] = [:]
+    var libraryViewportRect: CGRect = .zero
     var studioVideoRect: CGRect = .zero
+    var studioVideoCorners: (top: CGFloat, bottom: CGFloat) = (18, 0)
+    var captureStudioVideoFrame: (() -> NSImage?)?
+
+    func setCover(_ snapshot: CoverGeometrySnapshot, for projectId: String, token: UUID) {
+        entries[projectId] = TrackedCoverEntry(token: token, snapshot: snapshot)
+    }
+
+    func clearCover(for projectId: String, token: UUID) {
+        if entries[projectId]?.token == token {
+            entries.removeValue(forKey: projectId)
+        }
+    }
+
+    func coverSnapshot(for projectId: String) -> CoverGeometrySnapshot? {
+        entries[projectId]?.snapshot
+    }
+
+    func visibleCoverSnapshot(for projectId: String, fallbackViewportSize: CGSize) -> CoverGeometrySnapshot? {
+        guard let snap = entries[projectId]?.snapshot,
+              snap.rect.width > 10,
+              snap.rect.height > 10 else {
+            return nil
+        }
+        let viewport = (libraryViewportRect.width > 10 && libraryViewportRect.height > 10)
+            ? libraryViewportRect
+            : CGRect(origin: .zero, size: fallbackViewportSize)
+        let intersection = snap.rect.intersection(viewport)
+        guard !intersection.isNull,
+              intersection.width >= snap.rect.width * 0.90,
+              intersection.height >= snap.rect.height * 0.85 else {
+            return nil
+        }
+        return snap
+    }
+}
+
+/// Enforces macOS native `.overlay` scroller style on the enclosing `NSScrollView`
+/// so showing/hiding scrollbars never shifts centered layouts horizontally,
+/// even when an external mouse forces system-wide `.legacy` scrollbars.
+struct OverlayScrollerEnforcer: NSViewRepresentable {
+    func makeNSView(context: Context) -> EnforcerView {
+        EnforcerView()
+    }
+
+    func updateNSView(_ nsView: EnforcerView, context: Context) {
+        nsView.enforceOverlayScroller()
+    }
+
+    final class EnforcerView: NSView {
+        private weak var observedScrollView: NSScrollView?
+        private var styleObserver: NSObjectProtocol?
+        private var scrollerStyleKVO: NSKeyValueObservation?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            enforceOverlayScroller()
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            enforceOverlayScroller()
+        }
+
+        override func layout() {
+            super.layout()
+            enforceOverlayScroller()
+        }
+
+        func enforceOverlayScroller() {
+            guard let scrollView = enclosingScrollView ?? locateScrollViewAncestor() else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.applyOnceIfFound()
+                }
+                return
+            }
+            attachAndApply(to: scrollView)
+        }
+
+        private func applyOnceIfFound() {
+            if let scrollView = enclosingScrollView ?? locateScrollViewAncestor() {
+                attachAndApply(to: scrollView)
+            }
+        }
+
+        private func locateScrollViewAncestor() -> NSScrollView? {
+            var current: NSView? = superview
+            while let v = current {
+                if let sv = v as? NSScrollView { return sv }
+                current = v.superview
+            }
+            return nil
+        }
+
+        private func attachAndApply(to scrollView: NSScrollView) {
+            if observedScrollView !== scrollView {
+                observedScrollView = scrollView
+                scrollerStyleKVO?.invalidate()
+                if let styleObserver {
+                    NotificationCenter.default.removeObserver(styleObserver)
+                    self.styleObserver = nil
+                }
+                scrollerStyleKVO = scrollView.observe(\.scrollerStyle, options: [.new]) { [weak scrollView] _, _ in
+                    DispatchQueue.main.async {
+                        guard let sv = scrollView, sv.scrollerStyle != .overlay else { return }
+                        sv.scrollerStyle = .overlay
+                    }
+                }
+                styleObserver = NotificationCenter.default.addObserver(
+                    forName: NSScroller.preferredScrollerStyleDidChangeNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak scrollView] _ in
+                    guard let sv = scrollView, sv.scrollerStyle != .overlay else { return }
+                    sv.scrollerStyle = .overlay
+                }
+            }
+            if scrollView.scrollerStyle != .overlay {
+                scrollView.scrollerStyle = .overlay
+            }
+        }
+
+        deinit {
+            scrollerStyleKVO?.invalidate()
+            if let styleObserver {
+                NotificationCenter.default.removeObserver(styleObserver)
+            }
+        }
+    }
 }
 
 private struct HeroGeometryTrackerKey: EnvironmentKey {
@@ -172,6 +312,13 @@ enum WindowDebugSnapshotter {
 
             captureWindow(mainWindow, to: outputDir.appendingPathComponent("00_library_home.png"))
             writeReport(buildLayoutReport(for: mainWindow), to: outputDir.appendingPathComponent("layout_report.txt"))
+
+            if ProcessInfo.processInfo.environment["SUBTITLE_FACTORY_DEBUG_SNAPSHOT_MODE"] == "polish" {
+                await runPolishVerificationSuite(mainWindow: mainWindow, store: store, outputDir: outputDir)
+                store.shutdown()
+                NSApp.terminate(nil)
+                return
+            }
 
             var perfLines: [String] = [
                 String(format: "startup_connected_plus_projects_ms = %.1f", readyMs),
@@ -444,7 +591,164 @@ enum WindowDebugSnapshotter {
                 lines.append("button[\(name)] winRect = \(NSStringFromRect(winRect))")
             }
         }
+        if let rootView = window.contentView {
+            let scrollViews = collectScrollViews(in: rootView)
+            lines.append("scrollViews.count = \(scrollViews.count)")
+            for (idx, sv) in scrollViews.enumerated() {
+                let styleName = sv.scrollerStyle == .overlay ? "overlay" : "legacy"
+                lines.append("scrollView[\(idx)] scrollerStyle = \(styleName), frame = \(NSStringFromRect(sv.frame))")
+            }
+        }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func collectScrollViews(in view: NSView) -> [NSScrollView] {
+        var result: [NSScrollView] = []
+        if let sv = view as? NSScrollView {
+            result.append(sv)
+        }
+        for sub in view.subviews {
+            result.append(contentsOf: collectScrollViews(in: sub))
+        }
+        return result
+    }
+
+    private static func runPolishVerificationSuite(
+        mainWindow: NSWindow,
+        store: BackendStore,
+        outputDir: URL
+    ) async {
+        // 1. Tab switch layout alignment check (All vs Playlists)
+        store.libraryTab = .projects
+        store.collapsedPlaylistIds = Set(store.playlistBatches.map(\.batch.id))
+        store.expandedPlaylistIds = []
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        captureWindow(mainWindow, to: outputDir.appendingPathComponent("40_tab_all.png"))
+        writeReport(buildLayoutReport(for: mainWindow), to: outputDir.appendingPathComponent("layout_tab_all.txt"))
+
+        store.libraryTab = .playlists
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        captureWindow(mainWindow, to: outputDir.appendingPathComponent("41_tab_playlists.png"))
+        writeReport(buildLayoutReport(for: mainWindow), to: outputDir.appendingPathComponent("layout_tab_playlists.txt"))
+
+        store.libraryTab = .projects
+        try? await Task.sleep(nanoseconds: 350_000_000)
+
+        // 2. Playlist expand & collapse TRUE un-skewed mid-flight frames (one capture per cycle)
+        if let firstBatch = store.playlistBatches.first {
+            let bid = firstBatch.batch.id
+            store.expandedPlaylistIds.remove(bid)
+            store.collapsedPlaylistIds.insert(bid)
+            try? await Task.sleep(nanoseconds: 480_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("30_playlist_collapsed.png"))
+
+            // Expand @ 75ms -> settle -> Collapse @ 75ms
+            store.collapsedPlaylistIds.remove(bid)
+            store.expandedPlaylistIds.insert(bid)
+            try? await Task.sleep(nanoseconds: 75_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("31_playlist_expand_075ms.png"))
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("34_playlist_expand_settled.png"))
+
+            store.expandedPlaylistIds.remove(bid)
+            store.collapsedPlaylistIds.insert(bid)
+            try? await Task.sleep(nanoseconds: 75_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("35_playlist_collapse_075ms.png"))
+            try? await Task.sleep(nanoseconds: 450_000_000)
+
+            // Expand @ 150ms -> settle -> Collapse @ 145ms
+            store.collapsedPlaylistIds.remove(bid)
+            store.expandedPlaylistIds.insert(bid)
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("32_playlist_expand_150ms.png"))
+            try? await Task.sleep(nanoseconds: 420_000_000)
+
+            store.expandedPlaylistIds.remove(bid)
+            store.collapsedPlaylistIds.insert(bid)
+            try? await Task.sleep(nanoseconds: 145_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("36_playlist_collapse_145ms.png"))
+            try? await Task.sleep(nanoseconds: 420_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("38_playlist_collapse_settled.png"))
+        }
+
+        // 2b. Group collapse mid-flight frame
+        if let firstGroup = store.derivedGroupedSections.first {
+            store.collapsedGroups.insert(firstGroup.key)
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("38b_group_collapse_100ms.png"))
+            try? await Task.sleep(nanoseconds: 420_000_000)
+            store.collapsedGroups.remove(firstGroup.key)
+            try? await Task.sleep(nanoseconds: 460_000_000)
+        }
+
+        // 3. Inline link bar expand & collapse mid-flight frames
+        store.inlineLinkBarExpanded = true
+        try? await Task.sleep(nanoseconds: 110_000_000)
+        captureWindow(mainWindow, to: outputDir.appendingPathComponent("39a_linkbar_expand_110ms.png"))
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        store.inlineLinkBarExpanded = false
+        try? await Task.sleep(nanoseconds: 95_000_000)
+        captureWindow(mainWindow, to: outputDir.appendingPathComponent("39b_linkbar_collapse_095ms.png"))
+        try? await Task.sleep(nanoseconds: 420_000_000)
+
+        // 4. Hero close (Studio -> Home) frame-by-frame with paused video frame crossfade
+        let heroTarget = store.derivedGroupedSections.first?.projects.first(where: { $0.videoAvailable && $0.segmentsCount > 0 })
+            ?? store.projects.first(where: { $0.videoAvailable && $0.segmentsCount > 0 })
+            ?? store.projects.first
+        if let proj = heroTarget {
+            store.openProject(proj)
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            if store.segments.count >= 5 {
+                store.jumpToSegment(index: store.segments[min(4, store.segments.count - 1)].index)
+                try? await Task.sleep(nanoseconds: 450_000_000)
+            }
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("20_hero_studio_before_close.png"))
+
+            store.closeActiveProject()
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("21_hero_close_025ms.png"))
+            try? await Task.sleep(nanoseconds: 75_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("22_hero_close_100ms.png"))
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("23_hero_close_190ms.png"))
+            try? await Task.sleep(nanoseconds: 130_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("24_hero_close_320ms.png"))
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            captureWindow(mainWindow, to: outputDir.appendingPathComponent("25_hero_close_settled.png"))
+            let firstCloseReport = [
+                "close1.heroHiddenProjectId = \(store.heroHiddenProjectId ?? "nil")",
+                "close1.segmentsCount = \(store.segments.count)",
+                "close1.activeProject = \(store.activeProject?.id ?? "nil")"
+            ]
+
+            // 4b. Auto-reveal hero close (collapse group while in studio, then close)
+            var handoffLines = firstCloseReport
+            if let sec = store.derivedGroupedSections.first(where: { $0.projects.contains { $0.id == proj.id } }) {
+                store.openProject(proj)
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                store.collapsedGroups.insert(sec.key)
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                store.closeActiveProject()
+                try? await Task.sleep(nanoseconds: 160_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("26_hero_close_autoreveal_160ms.png"))
+                try? await Task.sleep(nanoseconds: 420_000_000)
+                captureWindow(mainWindow, to: outputDir.appendingPathComponent("27_hero_close_autoreveal_settled.png"))
+                handoffLines.append("close2.heroHiddenProjectId = \(store.heroHiddenProjectId ?? "nil")")
+                handoffLines.append("close2.segmentsCount = \(store.segments.count)")
+                handoffLines.append("close2.activeProject = \(store.activeProject?.id ?? "nil")")
+            }
+            writeReport(handoffLines.joined(separator: "\n") + "\n", to: outputDir.appendingPathComponent("hero_handoff_report.txt"))
+        }
+
+        // 5. Settings toast isolation (toast ONLY in Settings window, NOT in Main window!)
+        store.openSettings(tab: .ai)
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        store.showToast("DeepSeek 连接正常 (182 ms)", severity: .success, target: .settings)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        if let settingsWin = locateSettingsWindow(excluding: mainWindow) {
+            captureWindow(settingsWin, to: outputDir.appendingPathComponent("50_settings_window_toast.png"))
+        }
+        captureWindow(mainWindow, to: outputDir.appendingPathComponent("51_main_window_no_settings_toast.png"))
     }
 
     private static func writeReport(_ content: String, to fileURL: URL) {

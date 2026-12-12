@@ -1,9 +1,212 @@
 import AppKit
 import SwiftUI
 
+private final class NonReactiveFloatBox {
+    var value: CGFloat = 0
+}
+
+private struct VerticalDisclosureClipShape: Shape {
+    var isClipping: Bool
+
+    func path(in rect: CGRect) -> Path {
+        if !isClipping {
+            return Path(rect.insetBy(dx: -48, dy: -48))
+        }
+        return Path(CGRect(x: -36, y: 0, width: rect.width + 72, height: max(rect.height, 0)))
+    }
+}
+
+private struct AnimatableDisclosureBox<Content: View>: View, Animatable {
+    var progress: CGFloat
+    let targetHeight: CGFloat
+    let isSettledExpanded: Bool
+    @ViewBuilder let content: () -> Content
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        let p = min(max(progress, 0), 1)
+        let scaleY: CGFloat = 0.96 + 0.04 * p
+        let boxHeight: CGFloat? = isSettledExpanded ? nil : max(targetHeight * p, 0)
+
+        content()
+            .scaleEffect(x: 1.0, y: scaleY, anchor: .top)
+            .opacity(Double(p))
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .frame(height: boxHeight, alignment: .top)
+            .clipShape(VerticalDisclosureClipShape(isClipping: !isSettledExpanded))
+            .allowsHitTesting(isSettledExpanded || p > 0.85)
+    }
+}
+
+/// Strictly clipped top-anchored subtle-scale (0.96 <-> 1.0) disclosure container.
+/// Keeps expanded content unconstrained for native `LazyVGrid` virtualization when settled,
+/// and caps animated reveal height to the remaining viewport height so tall lists respond immediately
+/// without ever letting cards fly above the header or bleed onto subsequent sections.
+private struct ClippedScaleDisclosure<Content: View>: View {
+    @Environment(\.heroGeometryTracker) private var geometryTracker
+
+    let isExpanded: Bool
+    var topSpacing: CGFloat = 14
+    var animateChanges: Bool = true
+    var estimatedHeight: CGFloat = 240
+    @ViewBuilder let content: () -> Content
+
+    @State private var isMounted: Bool
+    @State private var isSettledExpanded: Bool
+    @State private var progress: CGFloat
+    @State private var animHeight: CGFloat
+    @State private var animationToken = UUID()
+    @State private var fallbackTask: Task<Void, Never>?
+    @State private var measuredHeightBox = NonReactiveFloatBox()
+    @State private var anchorMinYBox = NonReactiveFloatBox()
+
+    init(
+        isExpanded: Bool,
+        topSpacing: CGFloat = 14,
+        animateChanges: Bool = true,
+        estimatedHeight: CGFloat = 240,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.isExpanded = isExpanded
+        self.topSpacing = topSpacing
+        self.animateChanges = animateChanges
+        self.estimatedHeight = estimatedHeight
+        self.content = content
+        _isMounted = State(initialValue: isExpanded)
+        _isSettledExpanded = State(initialValue: isExpanded)
+        _progress = State(initialValue: isExpanded ? 1.0 : 0.0)
+        _animHeight = State(initialValue: max(estimatedHeight, 1))
+    }
+
+    private func clampedRevealHeight(_ raw: CGFloat) -> CGFloat {
+        let viewport = geometryTracker.libraryViewportRect
+        let viewportH = viewport.height > 100 ? viewport.height : 760
+        let viewportMaxY = viewport.height > 100 ? viewport.maxY : viewportH
+        let remaining = max(viewportMaxY - anchorMinYBox.value, 260)
+        let cap = min(remaining + 12, viewportH + 12)
+        return min(max(raw, 1), cap)
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .frame(height: 0)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.frame(in: .named("libraryHomeSpace")).minY
+                } action: { minY in
+                    anchorMinYBox.value = minY
+                }
+
+            if isMounted {
+                AnimatableDisclosureBox(
+                    progress: progress,
+                    targetHeight: animHeight,
+                    isSettledExpanded: isSettledExpanded
+                ) {
+                    content()
+                        .padding(.top, topSpacing)
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { height in
+                            if height > 1 {
+                                measuredHeightBox.value = height
+                            }
+                        }
+                }
+            }
+        }
+        .onChange(of: isExpanded) { _, nextExpanded in
+            handleExpansionChange(nextExpanded)
+        }
+        .onDisappear {
+            fallbackTask?.cancel()
+            fallbackTask = nil
+        }
+    }
+
+    private func scheduleFallbackCompletion(token: UUID, expanded: Bool, delayNs: UInt64) {
+        fallbackTask?.cancel()
+        fallbackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, animationToken == token else { return }
+            if expanded && isExpanded {
+                isSettledExpanded = true
+            } else if !expanded && !isExpanded {
+                isMounted = false
+            }
+        }
+    }
+
+    private func handleExpansionChange(_ nextExpanded: Bool) {
+        fallbackTask?.cancel()
+        fallbackTask = nil
+        let token = UUID()
+        animationToken = token
+
+        guard animateChanges else {
+            isMounted = nextExpanded
+            isSettledExpanded = nextExpanded
+            progress = nextExpanded ? 1.0 : 0.0
+            return
+        }
+
+        if nextExpanded {
+            if !isMounted {
+                let initialRaw = measuredHeightBox.value > 1 ? measuredHeightBox.value : (estimatedHeight + topSpacing)
+                animHeight = clampedRevealHeight(initialRaw)
+                progress = 0.0
+                isSettledExpanded = false
+                isMounted = true
+
+                DispatchQueue.main.async {
+                    guard animationToken == token, isExpanded else { return }
+                    let measuredRaw = measuredHeightBox.value > 1 ? measuredHeightBox.value : initialRaw
+                    animHeight = clampedRevealHeight(measuredRaw)
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.88), completionCriteria: .logicallyComplete) {
+                        progress = 1.0
+                    } completion: {
+                        guard animationToken == token, isExpanded else { return }
+                        isSettledExpanded = true
+                    }
+                    scheduleFallbackCompletion(token: token, expanded: true, delayNs: 440_000_000)
+                }
+            } else {
+                isSettledExpanded = false
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.88), completionCriteria: .logicallyComplete) {
+                    progress = 1.0
+                } completion: {
+                    guard animationToken == token, isExpanded else { return }
+                    isSettledExpanded = true
+                }
+                scheduleFallbackCompletion(token: token, expanded: true, delayNs: 440_000_000)
+            }
+        } else {
+            guard isMounted else { return }
+            if isSettledExpanded {
+                let raw = measuredHeightBox.value > 1 ? measuredHeightBox.value : (estimatedHeight + topSpacing)
+                animHeight = clampedRevealHeight(raw)
+                progress = 1.0
+                isSettledExpanded = false
+            }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.90), completionCriteria: .logicallyComplete) {
+                progress = 0.0
+            } completion: {
+                guard animationToken == token, !isExpanded else { return }
+                isMounted = false
+            }
+            scheduleFallbackCompletion(token: token, expanded: false, delayNs: 420_000_000)
+        }
+    }
+}
+
 struct LibraryHomeView: View {
     @EnvironmentObject private var store: BackendStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.heroGeometryTracker) private var geometryTracker
 
     var isInteractive: Bool = true
 
@@ -139,63 +342,92 @@ struct LibraryHomeView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                heroHeader
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        heroHeader
+                            .zIndex(2)
 
-                if case .error(let errMsg) = store.connectionState {
-                    HStack(spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.red)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("本地引擎异常")
-                                .font(.system(size: 13.5, weight: .semibold))
-                            Text(errMsg)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        ClippedScaleDisclosure(
+                            isExpanded: store.inlineLinkBarExpanded,
+                            topSpacing: 18,
+                            animateChanges: isInteractive,
+                            estimatedHeight: 84
+                        ) {
+                            inlineLinkInputCard
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Spacer(minLength: 8)
-                        Button("重试启动") {
-                            store.restartBackend()
-                        }
-                        .buttonStyle(.glassProminent)
-                        .tint(.red)
-                        .controlSize(.small)
+                        .zIndex(1)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(Color.red.opacity(colorScheme == .dark ? 0.16 : 0.08))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(Color.red.opacity(0.30), lineWidth: 1)
-                            )
-                    )
+
+                    if case .error(let errMsg) = store.connectionState {
+                        HStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.red)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("本地引擎异常")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                Text(errMsg)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Button("重试启动") {
+                                store.restartBackend()
+                            }
+                            .buttonStyle(.glassProminent)
+                            .tint(.red)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.red.opacity(colorScheme == .dark ? 0.16 : 0.08))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(Color.red.opacity(0.30), lineWidth: 1)
+                                )
+                        )
+                    }
+
+                    controlsRow
+
+                    if store.libraryTab != .trash {
+                        searchBar
+                    }
+
+                    contentArea
                 }
-
-                if store.inlineLinkBarExpanded {
-                    inlineLinkInputCard
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                controlsRow
-
-                if store.libraryTab != .trash {
-                    searchBar
-                }
-
-                contentArea
+                .padding(.horizontal, 28)
+                .padding(.top, 22)
+                .padding(.bottom, 48)
+                .frame(maxWidth: 1240, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .background(
+                    OverlayScrollerEnforcer()
+                        .frame(width: 0, height: 0)
+                )
             }
-            .padding(.horizontal, 28)
-            .padding(.top, 22)
-            .padding(.bottom, 48)
-            .frame(maxWidth: 1240, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .named("libraryHomeSpace"))
+            } action: { rect in
+                if rect.width > 1 && rect.height > 1 {
+                    geometryTracker.libraryViewportRect = rect
+                }
+            }
+            .onChange(of: store.libraryScrollRevealRequest?.id) { _, _ in
+                guard let req = store.libraryScrollRevealRequest else { return }
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    scrollProxy.scrollTo("hero-card-\(req.projectId)", anchor: .center)
+                }
+            }
         }
         .background(ThemePalette.canvas(for: colorScheme))
-        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: store.inlineLinkBarExpanded)
         .onChange(of: store.inlineLinkBarExpanded) { _, expanded in
             if expanded {
                 scheduleLinkFieldFocus()
@@ -336,9 +568,7 @@ struct LibraryHomeView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
-                        store.inlineLinkBarExpanded.toggle()
-                    }
+                    store.inlineLinkBarExpanded.toggle()
                 } label: {
                     Label(store.inlineLinkBarExpanded ? "收起链接" : "添加链接", systemImage: store.inlineLinkBarExpanded ? "chevron.up" : "link")
                         .font(.system(size: 13, weight: .medium))
@@ -346,6 +576,7 @@ struct LibraryHomeView: View {
                 }
                 .buttonStyle(.glass)
                 .tint(nil)
+                .animation(.spring(response: 0.28, dampingFraction: 0.84), value: store.inlineLinkBarExpanded)
 
                 Button {
                     store.pickAndImportLocalFile()
@@ -537,9 +768,7 @@ struct LibraryHomeView: View {
                 linkURLText = ""
                 linkTitleText = ""
                 linkValidationError = nil
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
-                    store.inlineLinkBarExpanded = false
-                }
+                store.inlineLinkBarExpanded = false
             }
         }
     }
@@ -663,14 +892,16 @@ struct LibraryHomeView: View {
 
                     ForEach(store.derivedGroupedSections) { section in
                         let isCollapsed = store.collapsedGroups.contains(section.key)
-                        VStack(alignment: .leading, spacing: 12) {
+                        let estimatedGroupH: CGFloat = store.compactListMode
+                            ? CGFloat(max(section.projects.count, 1)) * 74
+                            : CGFloat(max((section.projects.count + 3) / 4, 1)) * 238
+
+                        VStack(alignment: .leading, spacing: 0) {
                             Button {
-                                withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
-                                    if isCollapsed {
-                                        store.collapsedGroups.remove(section.key)
-                                    } else {
-                                        store.collapsedGroups.insert(section.key)
-                                    }
+                                if isCollapsed {
+                                    store.collapsedGroups.remove(section.key)
+                                } else {
+                                    store.collapsedGroups.insert(section.key)
                                 }
                             } label: {
                                 HStack(spacing: 8) {
@@ -678,6 +909,7 @@ struct LibraryHomeView: View {
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.secondary)
                                         .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                                        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: isCollapsed)
 
                                     Text(section.title)
                                         .font(.system(size: 13.5, weight: .semibold))
@@ -696,8 +928,14 @@ struct LibraryHomeView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .zIndex(2)
 
-                            if !isCollapsed {
+                            ClippedScaleDisclosure(
+                                isExpanded: !isCollapsed,
+                                topSpacing: 12,
+                                animateChanges: isInteractive,
+                                estimatedHeight: estimatedGroupH
+                            ) {
                                 Group {
                                     if store.compactListMode {
                                         LazyVStack(spacing: 10) {
@@ -731,6 +969,7 @@ struct LibraryHomeView: View {
                                                         }
                                                     }
                                                 )
+                                                .id("hero-card-\(project.id)")
                                             }
                                         }
                                     } else {
@@ -765,12 +1004,13 @@ struct LibraryHomeView: View {
                                                         }
                                                     }
                                                 )
+                                                .id("hero-card-\(project.id)")
                                             }
                                         }
                                     }
                                 }
-                                .transition(.opacity.combined(with: .move(edge: .top)))
                             }
+                            .zIndex(1)
                         }
                     }
                 }
@@ -807,17 +1047,16 @@ struct LibraryHomeView: View {
                     detail: detail,
                     items: items,
                     isExpanded: isExpanded,
+                    animateExpandChanges: isInteractive,
                     compactListMode: store.compactListMode,
                     gridColumns: gridColumns,
                     onToggleExpand: {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                            if isExpanded {
-                                store.expandedPlaylistIds.remove(detail.batch.id)
-                                store.collapsedPlaylistIds.insert(detail.batch.id)
-                            } else {
-                                store.collapsedPlaylistIds.remove(detail.batch.id)
-                                store.expandedPlaylistIds.insert(detail.batch.id)
-                            }
+                        if isExpanded {
+                            store.expandedPlaylistIds.remove(detail.batch.id)
+                            store.collapsedPlaylistIds.insert(detail.batch.id)
+                        } else {
+                            store.collapsedPlaylistIds.remove(detail.batch.id)
+                            store.expandedPlaylistIds.insert(detail.batch.id)
                         }
                     },
                     onOpenEpisode: { project in
@@ -940,9 +1179,7 @@ struct LibraryHomeView: View {
                 .foregroundStyle(.secondary)
 
             Button {
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
-                    store.inlineLinkBarExpanded = true
-                }
+                store.inlineLinkBarExpanded = true
             } label: {
                 Label("添加播放列表链接", systemImage: "link")
             }
@@ -970,9 +1207,7 @@ struct LibraryHomeView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
-                        store.inlineLinkBarExpanded = true
-                    }
+                    store.inlineLinkBarExpanded = true
                 } label: {
                     Label("添加链接", systemImage: "link")
                 }
@@ -1004,6 +1239,7 @@ private struct PlaylistBatchCardView: View {
     let detail: PlaylistBatchDetail
     let items: [PlaylistBatchItem]
     let isExpanded: Bool
+    let animateExpandChanges: Bool
     let compactListMode: Bool
     let gridColumns: [GridItem]
     let onToggleExpand: () -> Void
@@ -1021,8 +1257,11 @@ private struct PlaylistBatchCardView: View {
 
     var body: some View {
         let coverURLs = store.playlistCoverURLs(for: detail)
+        let estimatedListH: CGFloat = compactListMode
+            ? CGFloat(max(items.count, 1)) * 72
+            : CGFloat(max((items.count + 3) / 4, 1)) * 246
 
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 16) {
                 HStack(spacing: 14) {
                     ZStack(alignment: .bottomTrailing) {
@@ -1125,14 +1364,21 @@ private struct PlaylistBatchCardView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(ThemePalette.surfaceInset(for: colorScheme), in: Capsule())
+                        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: isExpanded)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(16)
             .layeredCard(cornerRadius: 16)
+            .zIndex(2)
 
-            if isExpanded {
+            ClippedScaleDisclosure(
+                isExpanded: isExpanded,
+                topSpacing: 14,
+                animateChanges: animateExpandChanges,
+                estimatedHeight: estimatedListH
+            ) {
                 Group {
                     if compactListMode {
                         LazyVStack(spacing: 8) {
@@ -1147,6 +1393,7 @@ private struct PlaylistBatchCardView: View {
                                     },
                                     onRetry: { onRetryItem(item) }
                                 )
+                                .id("hero-card-\(item.project?.id ?? item.id)")
                             }
                         }
                         .padding(.leading, 12)
@@ -1163,24 +1410,34 @@ private struct PlaylistBatchCardView: View {
                                     },
                                     onRetry: { onRetryItem(item) }
                                 )
+                                .id("hero-card-\(item.project?.id ?? item.id)")
                             }
                         }
                         .padding(.leading, 12)
                     }
                 }
-                .transition(.opacity.combined(with: .move(edge: .top)))
             }
+            .zIndex(1)
         }
     }
 }
 
 private struct PlaylistEpisodeCardView: View {
+    @EnvironmentObject private var store: BackendStore
+    @Environment(\.heroGeometryTracker) private var geometryTracker
+
     let item: PlaylistBatchItem
     let urls: (primary: URL?, fallback: URL?)
     let onOpen: () -> Void
     let onRetry: () -> Void
 
     @State private var isHovered = false
+    @State private var trackerToken = UUID()
+
+    private var isHiddenForHero: Bool {
+        guard let pid = item.project?.id else { return false }
+        return store.heroHiddenProjectId == pid
+    }
 
     private var badgeText: String {
         if let proj = item.project, proj.segmentsCount > 0 {
@@ -1211,6 +1468,8 @@ private struct PlaylistEpisodeCardView: View {
                             .padding(.vertical, 3)
                             .background(.black.opacity(0.64), in: Capsule())
                             .padding(10)
+                            .opacity(isHiddenForHero ? 0 : 1)
+                            .animation(.easeOut(duration: 0.14), value: isHiddenForHero)
                     }
                     .overlay(alignment: .topTrailing) {
                         Text(badgeText)
@@ -1223,6 +1482,8 @@ private struct PlaylistEpisodeCardView: View {
                                 in: Capsule()
                             )
                             .padding(10)
+                            .opacity(isHiddenForHero ? 0 : 1)
+                            .animation(.easeOut(duration: 0.14), value: isHiddenForHero)
                     }
                     .overlay(alignment: .bottomTrailing) {
                         if let duration = item.duration, duration > 0 {
@@ -1233,6 +1494,8 @@ private struct PlaylistEpisodeCardView: View {
                                 .padding(.vertical, 2.5)
                                 .background(.black.opacity(0.70), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 .padding(8)
+                                .opacity(isHiddenForHero ? 0 : 1)
+                                .animation(.easeOut(duration: 0.14), value: isHiddenForHero)
                         }
                     }
                     .overlay(alignment: .center) {
@@ -1303,6 +1566,28 @@ private struct PlaylistEpisodeCardView: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("libraryHomeSpace"))
+        } action: { cardRect in
+            if let pid = item.project?.id, cardRect.width > 1 && cardRect.height > 1 {
+                let coverRect = CGRect(
+                    x: cardRect.minX,
+                    y: cardRect.minY,
+                    width: cardRect.width,
+                    height: cardRect.width * (9.0 / 16.0)
+                )
+                geometryTracker.setCover(
+                    CoverGeometrySnapshot(rect: coverRect, topRadius: 16, bottomRadius: 0),
+                    for: pid,
+                    token: trackerToken
+                )
+            }
+        }
+        .onDisappear {
+            if let pid = item.project?.id {
+                geometryTracker.clearCover(for: pid, token: trackerToken)
+            }
+        }
     }
 }
 
@@ -1313,7 +1598,9 @@ private struct PlaylistEpisodeRowView: View {
     let onRetry: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.heroGeometryTracker) private var geometryTracker
     @State private var isHovered = false
+    @State private var trackerToken = UUID()
 
     private let stages: [(key: String, label: String)] = [
         ("download", "下载"),
@@ -1393,6 +1680,29 @@ private struct PlaylistEpisodeRowView: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("libraryHomeSpace"))
+        } action: { rowRect in
+            if let pid = item.project?.id, rowRect.width > 1 && rowRect.height > 1 {
+                // Row layout: leading padding 12 + index width 24 + spacing 12 = 48pt, thumbnail 82x46 centered vertically.
+                let coverRect = CGRect(
+                    x: rowRect.minX + 48,
+                    y: rowRect.midY - 23,
+                    width: 82,
+                    height: 46
+                )
+                geometryTracker.setCover(
+                    CoverGeometrySnapshot(rect: coverRect, topRadius: 8, bottomRadius: 8),
+                    for: pid,
+                    token: trackerToken
+                )
+            }
+        }
+        .onDisappear {
+            if let pid = item.project?.id {
+                geometryTracker.clearCover(for: pid, token: trackerToken)
+            }
+        }
     }
 
     private func stageForeground(for status: String) -> Color {
@@ -1446,6 +1756,9 @@ private func projectStatusBadge(for project: Project, activeTask: TaskStatus?) -
 }
 
 private struct ProjectCardView: View {
+    @EnvironmentObject private var store: BackendStore
+    @Environment(\.heroGeometryTracker) private var geometryTracker
+
     let project: Project
     var activeTask: TaskStatus? = nil
     let thumbnailURL: URL?
@@ -1456,6 +1769,11 @@ private struct ProjectCardView: View {
     let onTrash: () -> Void
 
     @State private var isHovered = false
+    @State private var trackerToken = UUID()
+
+    private var isHiddenForHero: Bool {
+        store.heroHiddenProjectId == project.id
+    }
 
     var body: some View {
         let badge = projectStatusBadge(for: project, activeTask: activeTask)
@@ -1484,6 +1802,8 @@ private struct ProjectCardView: View {
                                 in: Capsule()
                             )
                             .padding(10)
+                            .opacity(isHiddenForHero ? 0 : 1)
+                            .animation(.easeOut(duration: 0.14), value: isHiddenForHero)
                     }
                     .overlay(alignment: .bottomLeading) {
                         if let task = activeTask {
@@ -1497,6 +1817,8 @@ private struct ProjectCardView: View {
                                 }
                             }
                             .frame(height: 3.5)
+                            .opacity(isHiddenForHero ? 0 : 1)
+                            .animation(.easeOut(duration: 0.14), value: isHiddenForHero)
                         }
                     }
                     .overlay(alignment: .center) {
@@ -1584,6 +1906,26 @@ private struct ProjectCardView: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("libraryHomeSpace"))
+        } action: { cardRect in
+            if cardRect.width > 1 && cardRect.height > 1 {
+                let coverRect = CGRect(
+                    x: cardRect.minX,
+                    y: cardRect.minY,
+                    width: cardRect.width,
+                    height: cardRect.width * (9.0 / 16.0)
+                )
+                geometryTracker.setCover(
+                    CoverGeometrySnapshot(rect: coverRect, topRadius: 16, bottomRadius: 0),
+                    for: project.id,
+                    token: trackerToken
+                )
+            }
+        }
+        .onDisappear {
+            geometryTracker.clearCover(for: project.id, token: trackerToken)
+        }
         .contextMenu {
             Button("打开工作台", action: onOpen)
             if let task = activeTask {
@@ -1603,6 +1945,8 @@ private struct ProjectCardView: View {
 }
 
 private struct ProjectListRowView: View {
+    @Environment(\.heroGeometryTracker) private var geometryTracker
+
     let project: Project
     var activeTask: TaskStatus? = nil
     let thumbnailURL: URL?
@@ -1613,6 +1957,7 @@ private struct ProjectListRowView: View {
     let onTrash: () -> Void
 
     @State private var isHovered = false
+    @State private var trackerToken = UUID()
 
     var body: some View {
         let badge = projectStatusBadge(for: project, activeTask: activeTask)
@@ -1706,6 +2051,27 @@ private struct ProjectListRowView: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("libraryHomeSpace"))
+        } action: { rowRect in
+            if rowRect.width > 1 && rowRect.height > 1 {
+                // Row layout: horizontal padding 14, leading thumbnail 82x46 centered vertically.
+                let coverRect = CGRect(
+                    x: rowRect.minX + 14,
+                    y: rowRect.midY - 23,
+                    width: 82,
+                    height: 46
+                )
+                geometryTracker.setCover(
+                    CoverGeometrySnapshot(rect: coverRect, topRadius: 9, bottomRadius: 9),
+                    for: project.id,
+                    token: trackerToken
+                )
+            }
+        }
+        .onDisappear {
+            geometryTracker.clearCover(for: project.id, token: trackerToken)
+        }
         .contextMenu {
             Button("打开工作台", action: onOpen)
             if let task = activeTask {
@@ -1727,7 +2093,6 @@ private struct ProjectListRowView: View {
 private struct ProjectThumbnailView: View {
     @EnvironmentObject private var store: BackendStore
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.heroGeometryTracker) private var geometryTracker
 
     let primaryURL: URL?
     var fallbackURL: URL? = nil
@@ -1758,13 +2123,7 @@ private struct ProjectThumbnailView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .opacity(isHiddenForHero ? 0 : 1)
-        .onGeometryChange(for: CGRect.self) { proxy in
-            proxy.frame(in: .named("rootWindowSpace"))
-        } action: { rect in
-            if let trackingProjectId, rect.width > 1 && rect.height > 1 {
-                geometryTracker.coverFrames[trackingProjectId] = rect
-            }
-        }
+        .transaction { $0.animation = nil }
         .task(id: taskKey) {
             if let immediate = store.cachedThumbnail(primaryURL: primaryURL, fallbackURL: fallbackURL) {
                 if loadedImage !== immediate {

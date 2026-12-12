@@ -104,6 +104,7 @@ private struct AnimatablePlayerContainer<Content: View>: View, Animatable {
 struct ProjectStudioView: View {
     @EnvironmentObject private var store: BackendStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.heroGeometryTracker) private var geometryTracker
 
     let project: Project
     var hidePlayerForHeroTransition: Bool = false
@@ -328,6 +329,13 @@ struct ProjectStudioView: View {
                 }
             }
             playerController.load(url: store.videoPlaybackURL(for: project))
+            let capturedController = playerController
+            let capturedStore = store
+            geometryTracker.captureStudioVideoFrame = { [weak capturedController, weak capturedStore] in
+                let latest = capturedStore?.activeProject ?? project
+                let audioOnly = !latest.videoAvailable && latest.audioAvailable
+                return capturedController?.captureCurrentFrame(isAudioOnly: audioOnly)
+            }
             rebuildSegmentCaches()
             playerController.updateSegments(store.segments)
             syncQuickEditToCurrentFocus(force: true)
@@ -336,6 +344,7 @@ struct ProjectStudioView: View {
             }
         }
         .onDisappear {
+            geometryTracker.captureStudioVideoFrame = nil
             shortcutMonitor.stop()
             playerController.pause()
         }
@@ -364,6 +373,13 @@ struct ProjectStudioView: View {
                 }
             }
             playerController.load(url: store.videoPlaybackURL(for: project))
+            let capturedController = playerController
+            let capturedStore = store
+            geometryTracker.captureStudioVideoFrame = { [weak capturedController, weak capturedStore] in
+                let latest = capturedStore?.activeProject ?? project
+                let audioOnly = !latest.videoAvailable && latest.audioAvailable
+                return capturedController?.captureCurrentFrame(isAudioOnly: audioOnly)
+            }
             rebuildSegmentCaches()
             playerController.updateSegments(store.segments)
             syncQuickEditToCurrentFocus(force: true)
